@@ -1515,8 +1515,10 @@ test("Brain inline editor survives Settings redraw and failed background overvie
   tr.addEventListener = (/** @type {string} */ type, /** @type {any} */ fn) => { if (type === "click") trClicks.push(fn); };
   /** @type {(e: any) => void} */
   let msgHandler = () => {};
+  /** @type {any[]} */
+  const postedMsgs = [];
   const sb = /** @type {any} */ ({
-    acquireVsCodeApi: () => ({ getState: () => ({}), setState() {}, postMessage() {} }),
+    acquireVsCodeApi: () => ({ getState: () => ({}), setState() {}, postMessage(/** @type {any} */ m) { postedMsgs.push(m); } }),
     document: d, NodeFilter: { SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2 },
     setInterval: () => 0, setTimeout: () => 1, clearTimeout() {}, console, performance: { now: () => 0 },
   });
@@ -1561,4 +1563,27 @@ test("Brain inline editor survives Settings redraw and failed background overvie
   msgHandler({ data: { type: "brainUI", action: "overview", ok: false, error: "Temporary share hiccup" } });
   assert.equal(d.getElementById("memory-page").innerHTML, beforeFailHtml, "editor DOM was not rebuilt/clobbered");
   assert.equal(d.getElementById("brain-notice").textContent, "Temporary share hiccup", "error surfaced non-destructively in #brain-notice");
+
+  // 5. Switching brainFolder to a synthetic UNC path shows Loading state immediately, keeps Choose folder/Reset clickable,
+  // drops stale reqId responses, does not spam duplicate overview requests on redraw, and confirms once loaded.
+  const uncPath = "\\\\files.invalid\\share\\brain";
+  const nextHdr = { mode: "ready", label: "On", pendingCount: 0, context: `${uncPath}|c1|`, revision: 2 };
+  const beforeSwitch = postedMsgs.filter((m) => m.type === "brainUI" && m.action === "overview").length;
+  msgHandler({ data: baseState({ brain: nextHdr, settings: memSettings({ brainFolder: uncPath, brainFolderDefault: "C:\\default\\brain" }) }) });
+  assert.equal(postedMsgs.filter((m) => m.type === "brainUI" && m.action === "overview").length, beforeSwitch + 1, "folder switch sends exactly 1 overview request");
+  // Redrawing Settings with the same context & revision (e.g. saved badge update) must NOT spam another overview request!
+  msgHandler({ data: baseState({ brain: nextHdr, settings: memSettings({ brainFolder: uncPath, brainFolderDefault: "C:\\default\\brain", saved: "brainFolder" }) }) });
+  assert.equal(postedMsgs.filter((m) => m.type === "brainUI" && m.action === "overview").length, beforeSwitch + 1, "Settings redraw with unchanged context/revision does not re-scan SMB");
+  assert.match(d.getElementById("transcript").innerHTML, /data-sact="pickBrainFolder"/, "Choose folder remains rendered while loading");
+  assert.match(d.getElementById("transcript").innerHTML, /data-sact="resetBrainFolder"/, "Reset to default remains rendered while loading");
+  assert.match(d.getElementById("memory-page").innerHTML, /Loading Brain from/, "shows immediate Loading state for new folder");
+
+  // Stale overview response with mismatched reqId is ignored (never restores old folder pages)
+  msgHandler({ data: { type: "brainUI", reqId: 1, action: "overview", ok: true, enabled: true, consented: true, readOnly: false, folder: "C:\\old-brain", isDefaultFolder: true, hasProject: false, pages: [{ id: "old", title: "Old", scope: "global", category: "K", updated_at: "2026-01-01" }], pendingCount: 0, legacy: { show: false } } });
+  assert.match(d.getElementById("memory-page").innerHTML, /Loading Brain from/, "stale reqId overview ignored");
+
+  // Current overview response confirms folder and page count clearly
+  msgHandler({ data: { type: "brainUI", action: "overview", ok: true, enabled: true, consented: true, readOnly: false, folder: uncPath, isDefaultFolder: false, hasProject: false, pages: [{ id: "p1", title: "Shared Page", scope: "global", category: "K", updated_at: "2026-01-01" }], pendingCount: 0, legacy: { show: false } } });
+  assert.match(d.getElementById("memory-page").innerHTML, /Using Brain folder \\\\files\.invalid\\share\\brain \(1 page\)/);
+  assert.match(d.getElementById("memory-page").innerHTML, /not moved or deleted/i);
 });

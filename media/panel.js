@@ -624,7 +624,9 @@
   }
 
   // Brain UI state inside Settings -> Memory (never persisted in webview state).
-  let brainContext = "", brainReqSeq = 0, brainSearchTimer = 0, brainRevision = -1;
+  let brainContext = "", brainLastFolder = "", brainReqSeq = 0, brainSearchTimer = 0, brainRevision = -1;
+  let brainOverviewReqId = 0, brainReadReqId = 0, brainTimelineReqId = 0, brainMaintReqId = 0;
+  let brainFolderJustChanged = false, brainMemoryTabNotified = false;
   let brainSubTab = "pages", brainScope = "all", brainQuery = "", brainNotice = "", brainNoticeKind = "";
   let brainOverview = /** @type {any} */ (null);
   let brainActivePage = /** @type {any} */ (null);
@@ -639,6 +641,7 @@
   function clearMemoryPage() {
     clearTimeout(brainSearchTimer);
     brainContext = "";
+    brainMemoryTabNotified = false;
     brainActivePage = null;
     brainEditing = false;
     brainLoadError = "";
@@ -647,6 +650,10 @@
   /** @param {string} action @param {Record<string, any>} [extra] */
   function postBrainUI(action, extra = {}) {
     const reqId = ++brainReqSeq;
+    if (action === "overview" || action === "list") brainOverviewReqId = reqId;
+    else if (action === "read") brainReadReqId = reqId;
+    else if (action === "timeline") brainTimelineReqId = reqId;
+    else if (action === "maintenance") brainMaintReqId = reqId;
     vscode.postMessage({ type: "brainUI", reqId, action, ...extra });
     return reqId;
   }
@@ -659,21 +666,53 @@
       brainSubTab = "pages";
       brainEditing = false;
       brainContext = state.brain.context;
+      brainLastFolder = String(brainContext.split("|")[0] || "");
       brainRevision = state.brain.revision;
-      vscode.postMessage({ type: "settingsScreen", action: "tab", tab: "memory" });
+      if (!brainMemoryTabNotified) {
+        brainMemoryTabNotified = true;
+        vscode.postMessage({ type: "settingsScreen", action: "tab", tab: "memory" });
+      }
       postBrainUI("overview", { scope: brainScope, query: brainQuery });
       postBrainUI("read", { id: wantPage });
       return;
     }
-    if (brainContext !== state.brain.context) {
+    const nextContext = state.brain.context;
+    const nextFolder = String(nextContext.split("|")[0] || "");
+    const contextChanged = brainContext !== nextContext;
+    const revisionChanged = brainRevision !== state.brain.revision;
+    if (contextChanged) {
+      const folderChanged = !!brainLastFolder && brainLastFolder !== nextFolder;
       clearMemoryPage();
-      brainContext = state.brain.context;
-      const root = $("memory-page");
-      if (root) root.textContent = "";
-    } else if (!redrawn && brainRevision === state.brain.revision) return;
+      brainContext = nextContext;
+      brainLastFolder = nextFolder;
+      brainRevision = state.brain.revision;
+      brainOverview = null;
+      brainTimeline = [];
+      brainMaintItems = [];
+      if (folderChanged) {
+        brainFolderJustChanged = true;
+        brainNotice = "";
+        brainNoticeKind = "";
+      }
+      drawBrainUI();
+      brainMemoryTabNotified = true;
+      vscode.postMessage({ type: "settingsScreen", action: "tab", tab: "memory" });
+      if (brainSubTab === "timeline") postBrainUI("timeline");
+      else if (brainSubTab === "maintenance") postBrainUI("maintenance");
+      postBrainUI("overview", { scope: brainScope, query: brainQuery });
+      return;
+    }
+    if (!revisionChanged) {
+      // Same context & revision after a Settings DOM redraw: re-mount existing view without re-scanning SMB!
+      if (redrawn && $("memory-page") && !$("memory-page").firstChild) drawBrainUI();
+      return;
+    }
     brainRevision = state.brain.revision;
     if (brainOverview && $("memory-page") && !$("memory-page").firstChild) drawBrainUI();
-    vscode.postMessage({ type: "settingsScreen", action: "tab", tab: "memory" });
+    if (!brainMemoryTabNotified) {
+      brainMemoryTabNotified = true;
+      vscode.postMessage({ type: "settingsScreen", action: "tab", tab: "memory" });
+    }
     if (brainSubTab === "timeline") postBrainUI("timeline");
     else if (brainSubTab === "maintenance") postBrainUI("maintenance");
     postBrainUI("overview", { scope: brainScope, query: brainQuery });
@@ -798,10 +837,18 @@
   /** @param {any} msg */
   function handleBrainUIMessage(msg) {
     if (!state?.settings || settingsTab !== "memory") return;
+    // Drop stale out-of-order responses from an earlier folder or request (synthetic tests omit reqId).
+    if (msg.reqId !== undefined) {
+      if ((msg.action === "overview" || msg.action === "list") && brainOverviewReqId && msg.reqId !== brainOverviewReqId) return;
+      if (msg.action === "read" && brainReadReqId && msg.reqId !== brainReadReqId) return;
+      if (msg.action === "timeline" && brainTimelineReqId && msg.reqId !== brainTimelineReqId) return;
+      if (msg.action === "maintenance" && brainMaintReqId && msg.reqId !== brainMaintReqId) return;
+    }
     if (!msg.ok && msg.error) {
       captureBrainDraft();
       brainNotice = String(msg.error);
       brainNoticeKind = "bad";
+      brainFolderJustChanged = false;
       if (!brainOverview && (msg.action === "overview" || msg.action === "list")) {
         brainLoadError = String(msg.error);
       }
@@ -821,6 +868,12 @@
     if (msg.action === "overview" || msg.action === "list") {
       brainLoadError = "";
       brainOverview = msg;
+      if (brainFolderJustChanged && msg.action === "overview") {
+        brainFolderJustChanged = false;
+        const count = Array.isArray(msg.pages) ? msg.pages.length : 0;
+        brainNotice = `Using Brain folder ${msg.folder || ""} (${count} page${count === 1 ? "" : "s"}). Existing files in your previous folder were not moved or deleted.`;
+        brainNoticeKind = "ok";
+      }
       // Do not clobber open editor form inputs when a background overview/list refresh arrives while editing,
       // unless the Memory pane container was rebuilt empty by a Settings redraw.
       if (brainEditing && $("memory-page")?.firstChild) return;
@@ -860,19 +913,16 @@
     const root = $("memory-page");
     if (!root || !state?.settings) return;
     const ov = brainOverview;
+    const pill = $("brain-alloy-pill");
+    if (pill) pill.innerHTML = ov?.alloyDetected ? `<span class="brain-pill ok">Alloy Brain</span>` : "";
     if (!ov) {
+      const targetFolder = state.settings.brainFolder || state.settings.brainFolderDefault || "";
       root.innerHTML = brainLoadError
         ? `<div class="settings-notice bad">${escape(brainLoadError)}</div><div class="brain-banner-acts"><button class="link-button" data-brain="retryOverview">Retry</button></div>`
-        : `<div class="hint">Loading Brain…</div>`;
+        : `<div class="hint">${targetFolder ? `Loading Brain from ${escape(targetFolder)}…` : "Loading Brain…"}</div>`;
       return;
     }
     const ro = !!ov.readOnly;
-    const folderLine = `<div class="memory-row"><span class="field-label">Brain folder</span>` +
-      (ov.alloyDetected ? `<span class="brain-pill ok">Alloy Brain</span>` : "") + `</div>` +
-      `<div class="brain-folder-path">${escape(ov.folder || "")}</div>` +
-      `<div class="memory-links"><button class="link" data-sact="pickBrainFolder">Choose folder…</button>` +
-      (!ov.isDefaultFolder ? `<button class="link" data-sact="resetBrainFolder">Reset to default</button>` : "") + `</div>`;
-
     const consentBanner = ov.enabled && !ov.consented
       ? `<div class="brain-banner">Confirm gateway <b>${escape(ov.origin)}</b> before Brain sends excerpts.<div class="brain-banner-acts"><button class="link-button primary" data-brain="consent">Confirm gateway…</button></div></div>`
       : "";
@@ -960,7 +1010,7 @@
         (rows ? `<ul>${rows}</ul>` : `<div class="hint">No queued maintenance items.</div>`);
     }
 
-    keepFocus(root, () => { root.innerHTML = folderLine + consentBanner + legacyBanner + noticeHtml + subTabs + bodyHtml; }, $("stab-memory"));
+    keepFocus(root, () => { root.innerHTML = consentBanner + legacyBanner + noticeHtml + subTabs + bodyHtml; }, $("stab-memory"));
   }
 
   // ------------------------------------------------------------- settings --
@@ -1028,6 +1078,7 @@
     // The form is rebuilt only when its structure changes; saved values are put in place, so focus stays where it is.
     const shape = JSON.stringify({ tab: settingsTab, noEndpoint: !s.endpoint, models: s.models, hasKey: s.hasKey, keyElsewhere: !!s.keyElsewhere, docs: s.docs.map((/** @type {any} */ d) => d.path), docsSearch: s.docsSearch, canTestEmbedding: s.canTestEmbedding,
       automaticMemory: s.automaticMemory, brainFolder: s.brainFolder, brainRecall: s.brainRecall, brainAutoReview: s.brainAutoReview, brainEmbed: s.brainEmbed,
+      memoryMissing: !!s.memoryMissing, brainMissing: !!s.brainMissing, needsReload: !!s.needsReload,
       promptCaching: s.promptCaching, cacheActive: !!s.cacheActive, cacheDetected: s.cacheDetected?.value ?? null, compactAtCustom: !!s.compactAtCustom, compactAtDefault: s.compactAtDefault,
       maxRoundsCustom: !!s.maxRoundsCustom, maxRoundsDefault: s.maxRoundsDefault, hasScratchFolder: !!s.scratchFolder,
       locked: s.locked, orgDocs: s.orgDocs, docsLocked: s.docsLocked, orgRules: s.orgRules, policyError: s.policyError,
@@ -1147,7 +1198,7 @@
         `<div class="segs" role="group" aria-labelledby="sf-automaticMemory-label">` +
         [["on", "On"], ["off", "Off"]].map(([value, text]) => `<button class="seg${s.automaticMemory === value ? " on" : ""}" data-sfield="automaticMemory" data-value="${value}" aria-pressed="${s.automaticMemory === value}">${text}</button>`).join("") + `</div>` +
         `</div><div class="hint">Versioned Markdown Brain pages, contextual recall, and optional local maintenance. Off keeps saved pages on disk.</div>` +
-        (s.memoryMissing ? `<div class="settings-notice bad">Automatic memory isn’t registered. Run <b>Developer: Reload Window</b> from the Command Palette.</div>` : "") +
+        (s.memoryMissing || s.brainMissing ? `<div class="settings-notice bad">${s.memoryMissing ? "Automatic memory isn’t" : "Some Brain settings aren’t"} registered yet after updating Solder. Click Reload Window — or close all VS Code windows and reopen VS Code. <button class="link-button primary" data-sact="reloadWindow">Reload Window</button></div>` : "") +
         `<div class="memory-row"><span class="field-label">Contextual recall${saved("brainRecall")}</span>` +
         `<div class="segs" role="group" aria-label="Contextual recall">` +
         [["on", "On"], ["off", "Off"]].map(([value, text]) => `<button class="seg${(s.brainRecall || "on") === value ? " on" : ""}" data-sfield="brainRecall" data-value="${value}" aria-pressed="${(s.brainRecall || "on") === value}">${text}</button>`).join("") + `</div></div>` +
@@ -1158,6 +1209,10 @@
         `<div class="segs" role="group" aria-label="Meaning search">` +
         [["on", "On"], ["off", "Off"]].map(([value, text]) => `<button class="seg${(s.brainEmbed || "off") === value ? " on" : ""}" data-sfield="brainEmbed" data-value="${value}" aria-pressed="${(s.brainEmbed || "off") === value}">${text}</button>`).join("") + `</div></div>` +
         (s.brainEmbed === "on" ? `<div class="memory-links"><button class="link" data-brain="embedNow">Embed now</button><span class="grey">Uses Docs / RAG embeddings model</span></div>` : "") +
+        `<div class="memory-row"><span class="field-label">Brain folder${saved("brainFolder")}</span><span id="brain-alloy-pill">${brainOverview?.alloyDetected ? `<span class="brain-pill ok">Alloy Brain</span>` : ""}</span></div>` +
+        `<div class="brain-folder-path">${escape(s.brainFolder || s.brainFolderDefault || "")}</div>` +
+        `<div class="memory-links"><button class="link" data-sact="pickBrainFolder">Choose folder…</button>` +
+        (s.brainFolder ? `<button class="link" data-sact="resetBrainFolder">Reset to default</button>` : "") + `</div>` +
         `<div id="memory-page"></div>`),
       rules: section("",
         label("Your rules", "rules", saved("rules")) + `<textarea class="field area" id="sf-rules" data-field="rules" rows="4" placeholder="We target Python 3.10 and Node 18.&#10;Never edit files under generated/.">${escape(s.rules)}</textarea>` +
@@ -1236,6 +1291,7 @@
       `<div id="settings-panel" class="settings-panel${!fresh && settingsTabShown !== settingsTab ? " swap" : ""}" role="tabpanel" aria-labelledby="stab-${settingsTab}">` +
       (s.version ? `<div class="settings-version">Solder ${escape(s.version)}</div>` : "") +
       `<div id="settings-notice" class="settings-notice ${noticeKind || ""}" role="status">${escape(noticeText)}</div>` +
+      (s.needsReload && !(settingsTab === "memory" && (s.memoryMissing || s.brainMissing)) ? `<div class="actions-row"><button class="link-button primary" data-sact="reloadWindow">Reload Window</button></div>` : "") +
       (s.policyError ? `<div class="settings-notice bad">${escape(s.policyError)}</div>` : "") +
       panels[settingsTab] + `</div></div>`;
     const before = transcript.scrollTop;

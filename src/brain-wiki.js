@@ -43,6 +43,7 @@ const LOCK_TIMEOUT_MS = 15_000;
 const LOCK_POLL_MS = 25;
 const FOREIGN_STALE_LOCK_MS = 60_000;
 const REPLACE_RETRIES = 10;
+const SCAN_CONCURRENCY = 10;
 
 const ID_RE = /^[0-9a-f]{32}$/;
 const REVISION_RE = /^[0-9]{8}-[0-9a-f]{32}$/;
@@ -160,6 +161,65 @@ function isRegularFile(p) {
 function isRegularDir(p) {
   const st = lstatOrNull(p);
   return !!st && !st.isSymbolicLink() && st.isDirectory();
+}
+
+/** Check whether `child` is inside `parent` (normalized Windows-safe comparison).
+ * @param {string} parent @param {string} child */
+function isInsideFolder(parent, child) {
+  if (!parent || !child) return false;
+  const p = path.resolve(parent).toLowerCase().replace(/[\\/]+$/, "");
+  const c = path.resolve(child).toLowerCase();
+  return c === p || c.startsWith(p + path.sep);
+}
+
+/** @param {string} p */
+async function lstatAsyncOrNull(p) {
+  try { return await fs.promises.lstat(p); } catch { return null; }
+}
+
+/** @param {string} p */
+async function lstatBigIntAsyncOrNull(p) {
+  try { return await fs.promises.lstat(p, { bigint: true }); } catch { return null; }
+}
+
+/** @param {string} p */
+async function isRegularFileAsync(p) {
+  const st = await lstatAsyncOrNull(p);
+  return !!st && !st.isSymbolicLink() && st.isFile();
+}
+
+/** @param {string} p */
+async function isRegularDirAsync(p) {
+  const st = await lstatAsyncOrNull(p);
+  return !!st && !st.isSymbolicLink() && st.isDirectory();
+}
+
+/** @param {string} file @param {number} maxBytes */
+async function readHeadBytesAsync(file, maxBytes) {
+  const fh = await fs.promises.open(file, "r");
+  try {
+    const buf = Buffer.alloc(maxBytes);
+    const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytesRead);
+  } finally {
+    await fh.close();
+  }
+}
+
+/** Run async mapper with bounded concurrency so SMB/VPN scans stay responsive without flooding file handles.
+ * @template T, R @param {T[]} items @param {number} limit @param {(item: T, index: number) => Promise<R>} fn @returns {Promise<R[]>} */
+async function mapConcurrent(items, limit, fn) {
+  if (!items.length) return [];
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 /** Synchronous brief pause without spawning shells (used only inside short lock/rename retry loops).
@@ -425,7 +485,7 @@ function publishNew(dst, text) {
     } catch (err) {
       const code = /** @type {any} */ (err)?.code;
       if (code === "EEXIST") throw err;
-      if (code === "ENOSYS" || code === "EPERM" || code === "EXDEV") {
+      if (code === "ENOSYS" || code === "EPERM" || code === "EXDEV" || code === "ENOTSUP" || code === "EOPNOTSUPP" || code === "EINVAL" || code === "EACCES") {
         const fd = fs.openSync(dst, "wx");
         let ok = false;
         try {
@@ -513,7 +573,7 @@ function pidAlive(pid) {
 class BrainWiki {
   /**
    * @param {string} brainFolder Root folder of the Brain (e.g. `<dataRoot>/brain` or shared folder).
-   * @param {{writable?: boolean}} [options]
+   * @param {{writable?: boolean, localStorage?: string}} [options]
    */
   constructor(brainFolder, options = {}) {
     if (typeof brainFolder !== "string" || !brainFolder.trim()) {
@@ -523,11 +583,128 @@ class BrainWiki {
     this.wikiDir = path.join(this.root, "wiki");
     this.markerPath = path.join(this.wikiDir, MARKER_FILE);
     this.writable = options.writable !== false;
+    this._cacheRootKey = this.root.toLowerCase();
+    this._cacheDbPath = "";
+    if (typeof options.localStorage === "string" && options.localStorage.trim()) {
+      const dbPath = path.join(path.resolve(options.localStorage), "brain-cache.sqlite");
+      if (isInsideFolder(this.root, dbPath)) {
+        throw new Error("brain-cache.sqlite must stay in local storage, never inside the Brain folder.");
+      }
+      this._cacheDbPath = dbPath;
+    }
+    /** In-memory head cache keyed by `wiki:<id>` or `legacy:<sub>/<name>`.
+     * @type {Map<string, {name: string, size: number, mtimeNs: string, page: Record<string, any> | null, issue: string}>} */
+    this._headCache = new Map();
+    this._cacheLoaded = false;
     /** @type {Map<string, string>} */
     this.issues = new Map();
     /** @type {string} */
     this.catalogError = "";
     this._lockDepth = 0;
+  }
+
+  /** Open local `brain-cache.sqlite` (strictly in `<localStorage>`, never in `<brainFolder>`). */
+  _openCacheDB() {
+    if (!this._cacheDbPath) return null;
+    fs.mkdirSync(path.dirname(this._cacheDbPath), { recursive: true });
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(this._cacheDbPath);
+    db.exec(
+      "PRAGMA busy_timeout = 5000; " +
+      "PRAGMA journal_mode = WAL; " +
+      "CREATE TABLE IF NOT EXISTS page_heads (" +
+      "  brain_root TEXT NOT NULL," +
+      "  entry_key TEXT NOT NULL," +
+      "  file_name TEXT NOT NULL," +
+      "  size INTEGER NOT NULL," +
+      "  mtime_ns TEXT NOT NULL," +
+      "  page_json TEXT," +
+      "  issue TEXT NOT NULL DEFAULT ''," +
+      "  updated_at INTEGER NOT NULL," +
+      "  PRIMARY KEY (brain_root, entry_key)" +
+      ");"
+    );
+    return db;
+  }
+
+  /** Lazily warm `_headCache` from local `brain-cache.sqlite` (non-fatal on DB errors). */
+  _ensureCacheLoaded() {
+    if (this._cacheLoaded) return;
+    this._cacheLoaded = true;
+    if (!this._cacheDbPath || !fs.existsSync(this._cacheDbPath)) return;
+    let db = null;
+    try {
+      db = this._openCacheDB();
+      if (!db) return;
+      const rows = db.prepare(
+        "SELECT entry_key, file_name, size, mtime_ns, page_json, issue FROM page_heads WHERE brain_root = ?"
+      ).all(this._cacheRootKey);
+      for (const r of rows) {
+        let page = null;
+        if (typeof r.page_json === "string" && r.page_json) {
+          try { page = JSON.parse(r.page_json); } catch { continue; }
+        }
+        this._headCache.set(String(r.entry_key), {
+          name: String(r.file_name),
+          size: Number(r.size),
+          mtimeNs: String(r.mtime_ns),
+          page,
+          issue: String(r.issue || ""),
+        });
+      }
+    } catch { /* non-fatal local cache miss */ }
+    finally { try { db?.close(); } catch { /* ignore */ } }
+  }
+
+  /** Persist updated/removed head cache rows to local `brain-cache.sqlite` in one short transaction.
+   * @param {Map<string, {name: string, size: number, mtimeNs: string, page: Record<string, any> | null, issue: string}>} dirty
+   * @param {string[]} removed */
+  _persistHeadCache(dirty, removed) {
+    if (!this._cacheDbPath || (!dirty.size && !removed.length)) return;
+    let db = null;
+    try {
+      db = this._openCacheDB();
+      if (!db) return;
+      const now = Date.now();
+      const upsert = db.prepare(
+        "INSERT INTO page_heads (brain_root, entry_key, file_name, size, mtime_ns, page_json, issue, updated_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(brain_root, entry_key) DO UPDATE SET " +
+        "file_name = excluded.file_name, size = excluded.size, mtime_ns = excluded.mtime_ns, " +
+        "page_json = excluded.page_json, issue = excluded.issue, updated_at = excluded.updated_at"
+      );
+      const del = db.prepare("DELETE FROM page_heads WHERE brain_root = ? AND entry_key = ?");
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const [key, entry] of dirty.entries()) {
+          upsert.run(
+            this._cacheRootKey,
+            key,
+            entry.name,
+            entry.size,
+            entry.mtimeNs,
+            entry.page ? JSON.stringify(entry.page) : null,
+            entry.issue || "",
+            now
+          );
+        }
+        for (const key of removed) del.run(this._cacheRootKey, key);
+        db.exec("COMMIT");
+      } catch (err) {
+        try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+        throw err;
+      }
+    } catch { /* non-fatal local cache write error */ }
+    finally { try { db?.close(); } catch { /* ignore */ } }
+  }
+
+  /** Invalidate cached head for one page ID after a local write/archive/restore. @param {string} pageId */
+  _invalidateHead(pageId) {
+    const key = "wiki:" + pageId;
+    this._headCache.delete(key);
+    if (this._cacheDbPath && fs.existsSync(this._cacheDbPath)) {
+      this._persistHeadCache(new Map(), [key]);
+    }
   }
 
   /** Ensure README.md exists only if absent (never clobbers user edits or aboutme*.md). */
@@ -546,6 +723,164 @@ class BrainWiki {
   }
 
   /**
+   * Inspect `wiki/` without modifying disk: reports Alloy marker/evidence/occupancy/foreign entries.
+   * @returns {{marker: boolean, occupied: boolean, evidence: boolean, foreign: boolean}}
+   */
+  _inspectWikiDir() {
+    if (isRegularFile(this.markerPath)) {
+      return { marker: true, occupied: true, evidence: true, foreign: false };
+    }
+    const wikiStat = lstatOrNull(this.wikiDir);
+    if (!wikiStat) return { marker: false, occupied: false, evidence: false, foreign: false };
+    if (wikiStat.isSymbolicLink() || !wikiStat.isDirectory()) {
+      return { marker: false, occupied: true, evidence: false, foreign: true };
+    }
+    let evidence = false;
+    let occupied = false;
+    const entries = fs.readdirSync(this.wikiDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const name = entry.name;
+      const full = path.join(this.wikiDir, name);
+      if (name.startsWith(".alloy-") && name.endsWith(".tmp")) continue;
+      if (name.startsWith("tmp") && name.endsWith(".tmp") && isRegularFile(full)) {
+        try {
+          if (readHeadBytes(full, 100).equals(MARKER_BYTES)) continue;
+        } catch { /* fall through to foreign check */ }
+      }
+      occupied = true;
+      if (ID_RE.test(name) && isRegularDir(full)) {
+        try {
+          for (const sub of fs.readdirSync(full, { withFileTypes: true })) {
+            if (!sub.name.toLowerCase().endsWith(".md")) continue;
+            const stem = sub.name.slice(0, -3);
+            if (!REVISION_RE.test(stem)) continue;
+            const parsed = this._readFile(path.join(full, sub.name), name, false);
+            if (parsed) { evidence = true; break; }
+          }
+        } catch { /* unreadable page dir still allowed as 32-hex dir */ }
+        continue;
+      }
+      if (name === "index.md" && isRegularFile(full)) {
+        try {
+          const firstLine = readHeadBytes(full, 32).toString("utf8").split(/\r?\n/, 1)[0].trim();
+          if (firstLine === "# Brain index") continue;
+        } catch { /* fall through */ }
+      }
+      if (name === "log.md" && isRegularFile(full)) {
+        try {
+          const firstLine = readHeadBytes(full, 32).toString("utf8").split(/\r?\n/, 1)[0].trim();
+          if (firstLine === "# Brain changes") continue;
+        } catch { /* fall through */ }
+      }
+      return { marker: false, occupied: true, evidence, foreign: true };
+    }
+    return { marker: false, occupied, evidence, foreign: false };
+  }
+
+  /**
+   * Side-effect-free validation for choosing a Brain folder in Settings (works in read-only mode
+   * and never creates `wiki/.alloy-wiki` before settings are saved).
+   */
+  validateFolder() {
+    const info = this._inspectWikiDir();
+    if (info.foreign) {
+      throw new Error("The existing wiki folder is not managed by Alloy. Choose an empty Brain location.");
+    }
+  }
+
+  /**
+   * Async non-blocking inspection of `wiki/` without modifying disk.
+   * @returns {Promise<{marker: boolean, occupied: boolean, evidence: boolean, foreign: boolean}>}
+   */
+  async _inspectWikiDirAsync() {
+    if (await isRegularFileAsync(this.markerPath)) {
+      return { marker: true, occupied: true, evidence: true, foreign: false };
+    }
+    const wikiStat = await lstatAsyncOrNull(this.wikiDir);
+    if (!wikiStat) return { marker: false, occupied: false, evidence: false, foreign: false };
+    if (wikiStat.isSymbolicLink() || !wikiStat.isDirectory()) {
+      return { marker: false, occupied: true, evidence: false, foreign: true };
+    }
+    let evidence = false;
+    let occupied = false;
+    const entries = await fs.promises.readdir(this.wikiDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const name = entry.name;
+      const full = path.join(this.wikiDir, name);
+      if (name.startsWith(".alloy-") && name.endsWith(".tmp")) continue;
+      if (name.startsWith("tmp") && name.endsWith(".tmp") && entry.isFile() && !entry.isSymbolicLink()) {
+        try {
+          if ((await readHeadBytesAsync(full, 100)).equals(MARKER_BYTES)) continue;
+        } catch { /* fall through to foreign check */ }
+      }
+      occupied = true;
+      if (ID_RE.test(name) && entry.isDirectory() && !entry.isSymbolicLink()) {
+        if (!evidence) {
+          try {
+            for (const sub of await fs.promises.readdir(full, { withFileTypes: true })) {
+              if (!sub.isFile() || sub.isSymbolicLink() || !sub.name.toLowerCase().endsWith(".md")) continue;
+              const stem = sub.name.slice(0, -3);
+              if (!REVISION_RE.test(stem)) continue;
+              const parsed = await this._readFileAsync(path.join(full, sub.name), name, false);
+              if (parsed) { evidence = true; break; }
+            }
+          } catch { /* unreadable page dir still allowed as 32-hex dir */ }
+        }
+        continue;
+      }
+      if (name === "index.md" && entry.isFile() && !entry.isSymbolicLink()) {
+        try {
+          const firstLine = (await readHeadBytesAsync(full, 32)).toString("utf8").split(/\r?\n/, 1)[0].trim();
+          if (firstLine === "# Brain index") continue;
+        } catch { /* fall through */ }
+      }
+      if (name === "log.md" && entry.isFile() && !entry.isSymbolicLink()) {
+        try {
+          const firstLine = (await readHeadBytesAsync(full, 32)).toString("utf8").split(/\r?\n/, 1)[0].trim();
+          if (firstLine === "# Brain changes") continue;
+        } catch { /* fall through */ }
+      }
+      return { marker: false, occupied: true, evidence, foreign: true };
+    }
+    return { marker: false, occupied, evidence, foreign: false };
+  }
+
+  /** Async non-blocking side-effect-free validation for choosing a Brain folder in Settings. */
+  async validateFolderAsync() {
+    const info = await this._inspectWikiDirAsync();
+    if (info.foreign) {
+      throw new Error("The existing wiki folder is not managed by Alloy. Choose an empty Brain location.");
+    }
+  }
+
+  /** Async read-only check for Alloy wiki management (never writes unless evidence needs marker and writable).
+   * @param {boolean} [create] @returns {Promise<string | null>} */
+  async _managedAsync(create = false) {
+    if (await isRegularFileAsync(this.markerPath)) return this.markerPath;
+    if (create && !this.writable) throw new Error("Brain is read-only.");
+    if (!create && !(await isRegularDirAsync(this.wikiDir))) return null;
+
+    const { evidence, occupied, foreign } = await this._inspectWikiDirAsync();
+    if (foreign) {
+      if (create) {
+        throw new Error("The existing wiki folder is not managed by Alloy. Choose an empty Brain location.");
+      }
+      return null;
+    }
+    if (evidence && !this.writable) return this.markerPath;
+    if (evidence || (create && !occupied)) {
+      await fs.promises.mkdir(this.wikiDir, { recursive: true });
+      try {
+        publishNew(this.markerPath, MARKER_TEXT);
+      } catch (err) {
+        if (/** @type {any} */ (err)?.code !== "EEXIST" || !(await isRegularFileAsync(this.markerPath))) throw err;
+      }
+      return this.markerPath;
+    }
+    return null;
+  }
+
+  /**
    * Exact Alloy 3.2.29 `Wiki._managed()` recognition and creation rules.
    * @param {boolean} [create]
    * @returns {string | null}
@@ -555,49 +890,12 @@ class BrainWiki {
     if (create && !this.writable) throw new Error("Brain is read-only.");
     if (!create && !isRegularDir(this.wikiDir)) return null;
 
-    let evidence = false;
-    let occupied = false;
-    if (isRegularDir(this.wikiDir)) {
-      const entries = fs.readdirSync(this.wikiDir, { withFileTypes: true });
-      for (const entry of entries) {
-        const name = entry.name;
-        const full = path.join(this.wikiDir, name);
-        if (name.startsWith(".alloy-") && name.endsWith(".tmp")) continue;
-        if (name.startsWith("tmp") && name.endsWith(".tmp") && isRegularFile(full)) {
-          try {
-            if (readHeadBytes(full, 100).equals(MARKER_BYTES)) continue;
-          } catch { /* fall through to foreign check */ }
-        }
-        occupied = true;
-        if (ID_RE.test(name) && isRegularDir(full)) {
-          try {
-            for (const sub of fs.readdirSync(full, { withFileTypes: true })) {
-              if (!sub.name.toLowerCase().endsWith(".md")) continue;
-              const stem = sub.name.slice(0, -3);
-              if (!REVISION_RE.test(stem)) continue;
-              const parsed = this._readFile(path.join(full, sub.name), name, false);
-              if (parsed) { evidence = true; break; }
-            }
-          } catch { /* unreadable page dir still allowed as 32-hex dir */ }
-          continue;
-        }
-        if (name === "index.md" && isRegularFile(full)) {
-          try {
-            const firstLine = readHeadBytes(full, 32).toString("utf8").split(/\r?\n/, 1)[0].trim();
-            if (firstLine === "# Brain index") continue;
-          } catch { /* fall through */ }
-        }
-        if (name === "log.md" && isRegularFile(full)) {
-          try {
-            const firstLine = readHeadBytes(full, 32).toString("utf8").split(/\r?\n/, 1)[0].trim();
-            if (firstLine === "# Brain changes") continue;
-          } catch { /* fall through */ }
-        }
-        if (create) {
-          throw new Error("The existing wiki folder is not managed by Alloy. Choose an empty Brain location.");
-        }
-        return null;
+    const { evidence, occupied, foreign } = this._inspectWikiDir();
+    if (foreign) {
+      if (create) {
+        throw new Error("The existing wiki folder is not managed by Alloy. Choose an empty Brain location.");
       }
+      return null;
     }
 
     if (evidence && !this.writable) return this.markerPath;
@@ -696,65 +994,54 @@ class BrainWiki {
   }
 
   /**
-   * Parse and validate a single revision file on disk.
-   * @param {string} filePath @param {string} folderId @param {boolean} [recordIssues]
-   * @returns {Record<string, any> | null}
+   * Pure parser for a single revision buffer (shared by sync and async readers).
+   * @param {Buffer} buf @param {string} filePath @param {string} folderId
+   * @returns {{page: Record<string, any> | null, issue: string}}
    */
-  _readFile(filePath, folderId, recordIssues = true) {
-    const st = lstatOrNull(filePath);
-    if (!st || st.isSymbolicLink() || !st.isFile() || st.size > MAX_REVISION) {
-      if (recordIssues) this.issues.set(filePath, "Unreadable or oversized revision file.");
-      return null;
-    }
+  _parseRevisionBuffer(buf, filePath, folderId) {
     let raw;
     try {
-      raw = UTF8_FATAL.decode(fs.readFileSync(filePath));
+      raw = UTF8_FATAL.decode(buf);
     } catch {
-      if (recordIssues) this.issues.set(filePath, "Unreadable or invalid UTF-8 revision file.");
-      return null;
+      return { page: null, issue: "Unreadable or invalid UTF-8 revision file." };
     }
     if (hasLoneSurrogate(raw)) {
-      if (recordIssues) this.issues.set(filePath, "Damaged revision encoding.");
-      return null;
+      return { page: null, issue: "Damaged revision encoding." };
     }
     const normalized = raw.replace(/\r\n?/g, "\n");
     const nl = normalized.indexOf("\n");
     if (nl < 0) {
-      if (recordIssues) this.issues.set(filePath, "Damaged revision header.");
-      return null;
+      return { page: null, issue: "Damaged revision header." };
     }
     const headerLine = normalized.slice(0, nl);
     const body = normalized.slice(nl + 1).trim();
     if (!headerLine.startsWith("<!-- alloy ") || !headerLine.endsWith(" -->") || !body) {
-      if (recordIssues) this.issues.set(filePath, "Damaged revision header or empty body.");
-      return null;
+      return { page: null, issue: "Damaged revision header or empty body." };
     }
     let meta;
     try {
       meta = JSON.parse(headerLine.slice(11, -4));
     } catch {
-      if (recordIssues) this.issues.set(filePath, "Damaged revision JSON header.");
-      return null;
+      return { page: null, issue: "Damaged revision JSON header." };
     }
     if (!meta || typeof meta !== "object" || Array.isArray(meta) || !validJsonValue(meta)) {
-      if (recordIssues) this.issues.set(filePath, "Invalid revision header.");
-      return null;
+      return { page: null, issue: "Invalid revision header." };
     }
     const name = path.basename(filePath);
     const stem = name.slice(0, -path.extname(name).length);
-    if (typeof meta.id !== "string" || meta.id !== folderId || !ID_RE.test(meta.id)) return null;
-    if (typeof meta.revision !== "string" || !REVISION_RE.test(meta.revision) || !stem.startsWith(meta.revision)) return null;
-    if (typeof meta.title !== "string" || !meta.title.trim()) return null;
-    if (typeof meta.category !== "string") return null;
-    if (typeof meta.scope !== "string" || !SCOPES.has(meta.scope)) return null;
-    if (typeof meta.owner !== "string" || (meta.scope === "global") !== (meta.owner === "")) return null;
-    if (meta.owner_title !== undefined && typeof meta.owner_title !== "string") return null;
-    if (typeof meta.summary !== "string") return null;
-    if (typeof meta.action !== "string" || !ACTIONS.has(meta.action)) return null;
-    if (typeof meta.updated_at !== "string") return null;
-    if (meta.chat_id !== undefined && typeof meta.chat_id !== "string") return null;
-    if (meta.message !== undefined && meta.message !== null && (!Number.isInteger(meta.message))) return null;
-    if (!Array.isArray(meta.sources) || !meta.sources.every((s) => s && typeof s === "object" && !Array.isArray(s))) return null;
+    if (typeof meta.id !== "string" || meta.id !== folderId || !ID_RE.test(meta.id)) return { page: null, issue: "" };
+    if (typeof meta.revision !== "string" || !REVISION_RE.test(meta.revision) || !stem.startsWith(meta.revision)) return { page: null, issue: "" };
+    if (typeof meta.title !== "string" || !meta.title.trim()) return { page: null, issue: "" };
+    if (typeof meta.category !== "string") return { page: null, issue: "" };
+    if (typeof meta.scope !== "string" || !SCOPES.has(meta.scope)) return { page: null, issue: "" };
+    if (typeof meta.owner !== "string" || (meta.scope === "global") !== (meta.owner === "")) return { page: null, issue: "" };
+    if (meta.owner_title !== undefined && typeof meta.owner_title !== "string") return { page: null, issue: "" };
+    if (typeof meta.summary !== "string") return { page: null, issue: "" };
+    if (typeof meta.action !== "string" || !ACTIONS.has(meta.action)) return { page: null, issue: "" };
+    if (typeof meta.updated_at !== "string") return { page: null, issue: "" };
+    if (meta.chat_id !== undefined && typeof meta.chat_id !== "string") return { page: null, issue: "" };
+    if (meta.message !== undefined && meta.message !== null && (!Number.isInteger(meta.message))) return { page: null, issue: "" };
+    if (!Array.isArray(meta.sources) || !meta.sources.every((s) => s && typeof s === "object" && !Array.isArray(s))) return { page: null, issue: "" };
 
     /** @type {Record<string, any>} */
     const page = {
@@ -777,14 +1064,61 @@ class BrainWiki {
     if (meta.restored_from !== undefined) page.restored_from = meta.restored_from;
     if (meta.action === "Imported") page.legacy_digest = digest(body);
 
+    let issue = "";
     if (stem !== meta.revision) {
       page.revision = "conflict-" + digest(folderId + "/" + name);
       page.is_conflict = true;
-      if (recordIssues) {
-        this.issues.set(filePath, "Conflicting revision. Inspect and restore from Timeline.");
-      }
+      issue = "Conflicting revision. Inspect and restore from Timeline.";
     }
+    return { page, issue };
+  }
+
+  /**
+   * Parse and validate a single revision file on disk (sync).
+   * @param {string} filePath @param {string} folderId @param {boolean} [recordIssues]
+   * @returns {Record<string, any> | null}
+   */
+  _readFile(filePath, folderId, recordIssues = true) {
+    const st = lstatOrNull(filePath);
+    if (!st || st.isSymbolicLink() || !st.isFile() || st.size > MAX_REVISION) {
+      if (recordIssues) this.issues.set(filePath, "Unreadable or oversized revision file.");
+      return null;
+    }
+    let buf;
+    try {
+      buf = fs.readFileSync(filePath);
+    } catch {
+      if (recordIssues) this.issues.set(filePath, "Unreadable or invalid UTF-8 revision file.");
+      return null;
+    }
+    const { page, issue } = this._parseRevisionBuffer(buf, filePath, folderId);
+    if (recordIssues && issue) this.issues.set(filePath, issue);
     return page;
+  }
+
+  /**
+   * Parse and validate a single revision file on disk (async).
+   * @param {string} filePath @param {string} folderId @param {boolean} [recordIssues] @param {fs.BigIntStats | null} [knownStat]
+   * @returns {Promise<{page: Record<string, any> | null, issue: string}>}
+   */
+  async _readFileAsync(filePath, folderId, recordIssues = true, knownStat = null) {
+    const st = knownStat || await lstatBigIntAsyncOrNull(filePath);
+    if (!st || st.isSymbolicLink() || !st.isFile() || Number(st.size) > MAX_REVISION) {
+      const issue = "Unreadable or oversized revision file.";
+      if (recordIssues) this.issues.set(filePath, issue);
+      return { page: null, issue };
+    }
+    let buf;
+    try {
+      buf = await fs.promises.readFile(filePath);
+    } catch {
+      const issue = "Unreadable or invalid UTF-8 revision file.";
+      if (recordIssues) this.issues.set(filePath, issue);
+      return { page: null, issue };
+    }
+    const parsed = this._parseRevisionBuffer(buf, filePath, folderId);
+    if (recordIssues && parsed.issue) this.issues.set(filePath, parsed.issue);
+    return parsed;
   }
 
   /**
@@ -805,9 +1139,9 @@ class BrainWiki {
       const name = entry.name;
       if (name.length < 11 || !/^[0-9]{8}/.test(name) || !name.toLowerCase().endsWith(".md")) continue;
       const full = path.join(folderPath, name);
-      const lst = lstatOrNull(full);
-      if (!lst || lst.isSymbolicLink() || !lst.isFile()) continue;
-      const stat = fs.statSync(full, { bigint: true });
+      let stat;
+      try { stat = fs.lstatSync(full, { bigint: true }); } catch { continue; }
+      if (stat.isSymbolicLink() || !stat.isFile()) continue;
       candidates.push({ name, full, seq: Number(name.slice(0, 8)), stat });
     }
     if (!candidates.length) {
@@ -861,24 +1195,92 @@ class BrainWiki {
     };
   }
 
-  /** Read a single legacy `facts/*.md` or `sessions/*.md` file (read-only).
-   * @param {"facts" | "sessions"} sub @param {string} filename @param {string} full @param {boolean} [recordIssues] */
-  _readLegacyFile(sub, filename, full, recordIssues = true) {
-    let st;
-    try { st = fs.lstatSync(full, { bigint: true }); } catch { return null; }
-    if (st.isSymbolicLink() || !st.isFile()) return null;
-    if (Number(st.size) > MAX_LEGACY_BYTES) {
-      if (recordIssues) this.issues.set(full, `Legacy Markdown file exceeds ${MAX_LEGACY_BYTES} bytes.`);
-      return null;
-    }
-    let raw;
+  /**
+   * Async version of `_scanFolder` for Timeline and single-page `readAsync()` without blocking Extension Host.
+   * @param {string} folderPath @param {string} folderId
+   */
+  async _scanFolderAsync(folderPath, folderId) {
+    /** @type {{name: string, full: string, seq: number, stat: fs.BigIntStats}[]} */
+    const candidates = [];
+    let entries;
     try {
-      raw = fs.readFileSync(full, "utf8").replace(/^\uFEFF/, "");
+      entries = await fs.promises.readdir(folderPath, { withFileTypes: true });
     } catch {
-      if (recordIssues) this.issues.set(full, "Unreadable legacy Markdown file.");
-      return null;
+      return { current: null, revisions: [], highest: 0, recovery: "", scopeConflict: false };
     }
-    const body = raw.replace(/\r\n?/g, "\n").trim();
+    const matching = entries.filter((entry) => {
+      if (entry.isSymbolicLink() || !entry.isFile()) return false;
+      const name = entry.name;
+      return name.length >= 11 && /^[0-9]{8}/.test(name) && name.toLowerCase().endsWith(".md");
+    });
+    const stats = await mapConcurrent(matching, SCAN_CONCURRENCY, async (entry) => {
+      const full = path.join(folderPath, entry.name);
+      const stat = await lstatBigIntAsyncOrNull(full);
+      if (!stat || stat.isSymbolicLink() || !stat.isFile()) return null;
+      return { name: entry.name, full, seq: Number(entry.name.slice(0, 8)), stat };
+    });
+    for (const c of stats) if (c) candidates.push(c);
+    if (!candidates.length) {
+      return { current: null, revisions: [], highest: 0, recovery: "", scopeConflict: false };
+    }
+    let highest = 0;
+    for (const c of candidates) if (c.seq > highest) highest = c.seq;
+    const headCandidates = candidates.filter((c) => c.seq === highest);
+    const heads = headCandidates.length;
+
+    candidates.sort((a, b) => (a.seq - b.seq) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const parsedList = await mapConcurrent(candidates, SCAN_CONCURRENCY, async (c) => ({
+      c,
+      parsed: (await this._readFileAsync(c.full, folderId, true, c.stat)).page,
+    }));
+
+    /** @type {Record<string, any>[]} */
+    const revisions = [];
+    /** @type {Record<string, any> | null} */
+    let current = null;
+    const scopesSeen = new Set();
+
+    for (const { c, parsed } of parsedList) {
+      if (!parsed) continue;
+      scopesSeen.add(`${parsed.scope}\0${parsed.owner}`);
+      revisions.push(parsed);
+      if (heads === 1 && c.seq === highest && !parsed.is_conflict) {
+        current = parsed;
+      }
+    }
+
+    if (heads > 1) {
+      this.issues.set(folderPath, "Conflicting latest revisions. Inspect and restore from Timeline.");
+      current = null;
+    }
+
+    const recovery = current
+      ? current.revision
+      : recoveryToken(
+        folderId,
+        headCandidates.map((c) => [
+          c.name,
+          Number(c.stat.size),
+          c.stat.mtimeNs,
+          process.platform === "win32" ? c.stat.birthtimeNs : c.stat.ctimeNs,
+        ])
+      );
+
+    return {
+      current,
+      revisions,
+      highest,
+      recovery,
+      scopeConflict: scopesSeen.size > 1,
+    };
+  }
+
+  /**
+   * Pure parser for a single legacy `facts/*.md` or `sessions/*.md` file buffer.
+   * @param {"facts" | "sessions"} sub @param {string} filename @param {string} full @param {string} raw @param {bigint} mtimeNs
+   */
+  _parseLegacyText(sub, filename, full, raw, mtimeNs) {
+    const body = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trim();
     if (!body) return null;
     const stem = filename.slice(0, -path.extname(filename).length);
     const firstLine = body.split("\n", 1)[0];
@@ -895,7 +1297,7 @@ class BrainWiki {
       owner_title: "",
       summary: clean(body.slice(0, 180).replace(/^[# ]+/, ""), MAX_SUMMARY),
       action: "Imported",
-      updated_at: isoTimestampNs(st.mtimeNs),
+      updated_at: isoTimestampNs(mtimeNs),
       chat_id: "",
       message: null,
       sources: [{ title: full }],
@@ -903,6 +1305,99 @@ class BrainWiki {
       path: full,
       legacy_digest: digest(body),
     };
+  }
+
+  /** Read a single legacy `facts/*.md` or `sessions/*.md` file (read-only, sync).
+   * @param {"facts" | "sessions"} sub @param {string} filename @param {string} full @param {boolean} [recordIssues] */
+  _readLegacyFile(sub, filename, full, recordIssues = true) {
+    let st;
+    try { st = fs.lstatSync(full, { bigint: true }); } catch { return null; }
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    if (Number(st.size) > MAX_LEGACY_BYTES) {
+      if (recordIssues) this.issues.set(full, `Legacy Markdown file exceeds ${MAX_LEGACY_BYTES} bytes.`);
+      return null;
+    }
+    let raw;
+    try {
+      raw = fs.readFileSync(full, "utf8");
+    } catch {
+      if (recordIssues) this.issues.set(full, "Unreadable legacy Markdown file.");
+      return null;
+    }
+    return this._parseLegacyText(sub, filename, full, raw, st.mtimeNs);
+  }
+
+  /** Read a single legacy `facts/*.md` or `sessions/*.md` file (async, with head cache).
+   * @param {"facts" | "sessions"} sub @param {string} filename @param {string} full @param {Map<string, any>} dirty @param {Set<string>} seenKeys */
+  async _readLegacyFileCachedAsync(sub, filename, full, dirty, seenKeys) {
+    const st = await lstatBigIntAsyncOrNull(full);
+    if (!st || st.isSymbolicLink() || !st.isFile()) return null;
+    const key = `legacy:${sub}/${filename}`;
+    seenKeys.add(key);
+    const size = Number(st.size);
+    const mtimeNs = st.mtimeNs.toString();
+    const cached = this._headCache.get(key);
+    if (cached && cached.name === filename && cached.size === size && cached.mtimeNs === mtimeNs) {
+      if (cached.issue) this.issues.set(full, cached.issue);
+      return cached.page;
+    }
+    if (size > MAX_LEGACY_BYTES) {
+      const issue = `Legacy Markdown file exceeds ${MAX_LEGACY_BYTES} bytes.`;
+      this.issues.set(full, issue);
+      const entry = { name: filename, size, mtimeNs, page: null, issue };
+      this._headCache.set(key, entry);
+      dirty.set(key, entry);
+      return null;
+    }
+    let raw;
+    try {
+      raw = await fs.promises.readFile(full, "utf8");
+    } catch {
+      this.issues.set(full, "Unreadable legacy Markdown file.");
+      return null;
+    }
+    const page = this._parseLegacyText(sub, filename, full, raw, st.mtimeNs);
+    const entry = { name: filename, size, mtimeNs, page, issue: "" };
+    this._headCache.set(key, entry);
+    dirty.set(key, entry);
+    return page;
+  }
+
+  /** Sync cached legacy reader used by head-only `_scanHeads()`.
+   * @param {"facts" | "sessions"} sub @param {string} filename @param {string} full @param {Map<string, any>} dirty @param {Set<string>} seenKeys */
+  _readLegacyFileCached(sub, filename, full, dirty, seenKeys) {
+    let st;
+    try { st = fs.lstatSync(full, { bigint: true }); } catch { return null; }
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const key = `legacy:${sub}/${filename}`;
+    seenKeys.add(key);
+    const size = Number(st.size);
+    const mtimeNs = st.mtimeNs.toString();
+    const cached = this._headCache.get(key);
+    if (cached && cached.name === filename && cached.size === size && cached.mtimeNs === mtimeNs) {
+      if (cached.issue) this.issues.set(full, cached.issue);
+      return cached.page;
+    }
+    if (size > MAX_LEGACY_BYTES) {
+      const issue = `Legacy Markdown file exceeds ${MAX_LEGACY_BYTES} bytes.`;
+      this.issues.set(full, issue);
+      const entry = { name: filename, size, mtimeNs, page: null, issue };
+      this._headCache.set(key, entry);
+      dirty.set(key, entry);
+      return null;
+    }
+    let raw;
+    try {
+      raw = fs.readFileSync(full, "utf8");
+    } catch {
+      this.issues.set(full, "Unreadable legacy Markdown file.");
+      return null;
+    }
+    const page = this._parseLegacyText(sub, filename, full, raw, st.mtimeNs);
+    const entry = { name: filename, size, mtimeNs, page, issue: "" };
+    this._headCache.set(key, entry);
+    dirty.set(key, entry);
+    return page;
   }
 
   /**
@@ -995,7 +1490,22 @@ class BrainWiki {
         }
       }
       if (highestNames.length !== 1) continue;
-      const head = this._readFile(path.join(folderPath, highestNames[0]), id, false);
+      const headName = highestNames[0];
+      const headFull = path.join(folderPath, headName);
+      this._ensureCacheLoaded();
+      let headStat;
+      try { headStat = fs.lstatSync(headFull, { bigint: true }); } catch { continue; }
+      if (headStat.isSymbolicLink() || !headStat.isFile()) continue;
+      const cacheKey = "wiki:" + id;
+      const cached = this._headCache.get(cacheKey);
+      let head;
+      if (cached && cached.name === headName && cached.size === Number(headStat.size) && cached.mtimeNs === headStat.mtimeNs.toString()) {
+        head = cached.page;
+      } else {
+        head = this._readFile(headFull, id, false);
+        const entry = { name: headName, size: Number(headStat.size), mtimeNs: headStat.mtimeNs.toString(), page: head, issue: "" };
+        this._headCache.set(cacheKey, entry);
+      }
       if (!head || head.is_conflict || head.action === "Archived") continue;
       if (!opts.allScopes && !visible(head, opts.chatId, opts.projectId)) continue;
       out.set(id, head);
@@ -1051,46 +1561,304 @@ class BrainWiki {
     return { managed, legacy };
   }
 
-  /**
-   * List active (non-Archived, non-quarantined) pages.
-   * @param {{chatId?: string, projectId?: string, allScopes?: boolean}} [opts]
-   * @returns {Record<string, any>[]}
-   */
-  pages(opts = {}) {
-    const { managed, legacy } = this._scanAll();
+  /** Pick ONLY the highest 8-digit sequence `.md` file(s) from a page directory's Dirent list (never reads `1..N-1`).
+   * @param {fs.Dirent[]} entries */
+  _pickHeadEntries(entries) {
+    let highest = -1;
+    /** @type {string[]} */
+    let headNames = [];
+    /** @type {string} */
+    let firstSeqName = "";
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isFile()) continue;
+      const name = entry.name;
+      if (name.length < 11 || !/^[0-9]{8}/.test(name) || !name.toLowerCase().endsWith(".md")) continue;
+      const seq = Number(name.slice(0, 8));
+      if (seq === 1 && !firstSeqName) firstSeqName = name;
+      if (seq < highest) continue;
+      if (seq > highest) {
+        highest = seq;
+        headNames = [name];
+      } else {
+        headNames.push(name);
+      }
+    }
+    return { highest, headNames, firstSeqName };
+  }
+
+  /** Fast head-only sync scan of a single page folder with local/in-memory head cache (skips revisions `1..N-1`).
+   * @param {string} folderPath @param {string} folderId @param {Map<string, any>} dirty @param {Set<string>} seenKeys @param {Record<string, any> | undefined} legacyMatch */
+  _scanHeadFolder(folderPath, folderId, dirty, seenKeys, legacyMatch) {
+    let entries;
+    try { entries = fs.readdirSync(folderPath, { withFileTypes: true }); }
+    catch { return { current: null, hasRevs: false }; }
+    const { highest, headNames, firstSeqName } = this._pickHeadEntries(entries);
+    if (!headNames.length) return { current: null, hasRevs: false };
+    if (headNames.length > 1) {
+      this.issues.set(folderPath, "Conflicting latest revisions. Inspect and restore from Timeline.");
+      return { current: null, hasRevs: true };
+    }
+    const headName = headNames[0];
+    const headFull = path.join(folderPath, headName);
+    let st;
+    try { st = fs.lstatSync(headFull, { bigint: true }); } catch { return { current: null, hasRevs: true }; }
+    if (st.isSymbolicLink() || !st.isFile()) return { current: null, hasRevs: true };
+    const key = "wiki:" + folderId;
+    seenKeys.add(key);
+    const size = Number(st.size);
+    const mtimeNs = st.mtimeNs.toString();
+    const cached = this._headCache.get(key);
+    /** @type {Record<string, any> | null} */
+    let parsed;
+    if (cached && cached.name === headName && cached.size === size && cached.mtimeNs === mtimeNs) {
+      if (cached.issue) this.issues.set(headFull, cached.issue);
+      parsed = cached.page;
+    } else {
+      if (size > MAX_REVISION) {
+        const issue = "Unreadable or oversized revision file.";
+        this.issues.set(headFull, issue);
+        const entry = { name: headName, size, mtimeNs, page: null, issue };
+        this._headCache.set(key, entry);
+        dirty.set(key, entry);
+        return { current: null, hasRevs: true };
+      }
+      let buf;
+      try { buf = fs.readFileSync(headFull); } catch {
+        this.issues.set(headFull, "Unreadable or invalid UTF-8 revision file.");
+        return { current: null, hasRevs: true };
+      }
+      const res = this._parseRevisionBuffer(buf, headFull, folderId);
+      if (res.issue) this.issues.set(headFull, res.issue);
+      parsed = res.page;
+      const entry = { name: headName, size, mtimeNs, page: parsed, issue: res.issue };
+      this._headCache.set(key, entry);
+      dirty.set(key, entry);
+    }
+
+    if (legacyMatch && firstSeqName) {
+      const imp = highest === 1 ? parsed : this._readFile(path.join(folderPath, firstSeqName), folderId, false);
+      if (imp && imp.action === "Imported" && imp.legacy_digest && imp.legacy_digest !== legacyMatch.legacy_digest) {
+        this.issues.set(folderPath, "The legacy Markdown changed after import. Review both copies.");
+      }
+    }
+    const current = parsed && !parsed.is_conflict ? parsed : null;
+    return { current, hasRevs: true };
+  }
+
+  /** Fast head-only async scan of a single page folder with local/in-memory head cache (skips revisions `1..N-1`).
+   * @param {string} folderPath @param {string} folderId @param {Map<string, any>} dirty @param {Set<string>} seenKeys @param {Record<string, any> | undefined} legacyMatch */
+  async _scanHeadFolderAsync(folderPath, folderId, dirty, seenKeys, legacyMatch) {
+    let entries;
+    try { entries = await fs.promises.readdir(folderPath, { withFileTypes: true }); }
+    catch { return { current: null, hasRevs: false }; }
+    const { highest, headNames, firstSeqName } = this._pickHeadEntries(entries);
+    if (!headNames.length) return { current: null, hasRevs: false };
+    if (headNames.length > 1) {
+      this.issues.set(folderPath, "Conflicting latest revisions. Inspect and restore from Timeline.");
+      return { current: null, hasRevs: true };
+    }
+    const headName = headNames[0];
+    const headFull = path.join(folderPath, headName);
+    const st = await lstatBigIntAsyncOrNull(headFull);
+    if (!st || st.isSymbolicLink() || !st.isFile()) return { current: null, hasRevs: true };
+    const key = "wiki:" + folderId;
+    seenKeys.add(key);
+    const size = Number(st.size);
+    const mtimeNs = st.mtimeNs.toString();
+    const cached = this._headCache.get(key);
+    /** @type {Record<string, any> | null} */
+    let parsed;
+    if (cached && cached.name === headName && cached.size === size && cached.mtimeNs === mtimeNs) {
+      if (cached.issue) this.issues.set(headFull, cached.issue);
+      parsed = cached.page;
+    } else {
+      const res = await this._readFileAsync(headFull, folderId, true, st);
+      parsed = res.page;
+      const entry = { name: headName, size, mtimeNs, page: parsed, issue: res.issue };
+      this._headCache.set(key, entry);
+      dirty.set(key, entry);
+    }
+
+    if (legacyMatch && firstSeqName) {
+      const imp = highest === 1
+        ? parsed
+        : (await this._readFileAsync(path.join(folderPath, firstSeqName), folderId, false)).page;
+      if (imp && imp.action === "Imported" && imp.legacy_digest && imp.legacy_digest !== legacyMatch.legacy_digest) {
+        this.issues.set(folderPath, "The legacy Markdown changed after import. Review both copies.");
+      }
+    }
+    const current = parsed && !parsed.is_conflict ? parsed : null;
+    return { current, hasRevs: true };
+  }
+
+  /** Head-only sync scan across all managed pages + legacy notes using local/in-memory cache. */
+  _scanHeads() {
+    this._ensureCacheLoaded();
+    this.issues.clear();
+    const dirty = new Map();
+    /** @type {Set<string>} */
+    const seenKeys = new Set();
+
+    /** @type {Map<string, Record<string, any>>} */
+    const legacy = new Map();
+    for (const sub of /** @type {("facts" | "sessions")[]} */ (["facts", "sessions"])) {
+      const dir = path.join(this.root, sub);
+      if (!isRegularDir(dir)) continue;
+      let entries;
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+      for (const entry of entries) {
+        if (!entry.name.toLowerCase().endsWith(".md")) continue;
+        const page = this._readLegacyFileCached(sub, entry.name, path.join(dir, entry.name), dirty, seenKeys);
+        if (page) legacy.set(page.id, page);
+      }
+    }
+
     /** @type {Record<string, any>[]} */
-    const out = [];
-    for (const scan of managed.values()) {
-      if (scan.current && scan.current.action !== "Archived") {
-        if (opts.allScopes || visible(scan.current, opts.chatId, opts.projectId)) {
-          out.push(scan.current);
+    const active = [];
+    /** @type {Set<string>} */
+    const managedIds = new Set();
+    const alloyDetected = this._managed(false) !== null;
+    if (alloyDetected && isRegularDir(this.wikiDir)) {
+      let entries;
+      try { entries = fs.readdirSync(this.wikiDir, { withFileTypes: true }); } catch { entries = []; }
+      for (const entry of entries) {
+        if (!ID_RE.test(entry.name) || entry.isSymbolicLink() || !entry.isDirectory()) continue;
+        const folderPath = path.join(this.wikiDir, entry.name);
+        managedIds.add(entry.name);
+        const scan = this._scanHeadFolder(folderPath, entry.name, dirty, seenKeys, legacy.get(entry.name));
+        if (scan.current && scan.current.action !== "Archived") {
+          active.push(scan.current);
         }
       }
     }
     for (const [id, leg] of legacy.entries()) {
-      if (managed.has(id)) continue;
-      if (opts.allScopes || visible(leg, opts.chatId, opts.projectId)) {
-        out.push(leg);
+      if (!managedIds.has(id)) active.push(leg);
+    }
+
+    /** @type {string[]} */
+    const removed = [];
+    for (const key of this._headCache.keys()) {
+      if (!seenKeys.has(key)) {
+        this._headCache.delete(key);
+        removed.push(key);
       }
     }
-    return out;
+    this._persistHeadCache(dirty, removed);
+    return { active, managedIds, legacy, alloyDetected };
+  }
+
+  /** Head-only async bounded-concurrency scan across all managed pages + legacy notes (never blocks Extension Host). */
+  async _scanHeadsAsync() {
+    this._ensureCacheLoaded();
+    this.issues.clear();
+    const dirty = new Map();
+    /** @type {Set<string>} */
+    const seenKeys = new Set();
+
+    /** @type {Map<string, Record<string, any>>} */
+    const legacy = new Map();
+    const legacyTasks = [];
+    for (const sub of /** @type {("facts" | "sessions")[]} */ (["facts", "sessions"])) {
+      const dir = path.join(this.root, sub);
+      if (!(await isRegularDirAsync(dir))) continue;
+      let entries;
+      try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { continue; }
+      for (const entry of entries) {
+        if (!entry.name.toLowerCase().endsWith(".md")) continue;
+        legacyTasks.push({ sub, name: entry.name, full: path.join(dir, entry.name) });
+      }
+    }
+    const legacyPages = await mapConcurrent(legacyTasks, SCAN_CONCURRENCY, (t) =>
+      this._readLegacyFileCachedAsync(t.sub, t.name, t.full, dirty, seenKeys)
+    );
+    for (const page of legacyPages) if (page) legacy.set(page.id, page);
+
+    /** @type {Record<string, any>[]} */
+    const active = [];
+    /** @type {Set<string>} */
+    const managedIds = new Set();
+    const alloyDetected = (await this._managedAsync(false)) !== null;
+    if (alloyDetected && await isRegularDirAsync(this.wikiDir)) {
+      let entries;
+      try { entries = await fs.promises.readdir(this.wikiDir, { withFileTypes: true }); } catch { entries = []; }
+      const pageIds = entries
+        .filter((e) => ID_RE.test(e.name) && !e.isSymbolicLink() && e.isDirectory())
+        .map((e) => e.name);
+      for (const id of pageIds) managedIds.add(id);
+      const scans = await mapConcurrent(pageIds, SCAN_CONCURRENCY, (id) =>
+        this._scanHeadFolderAsync(path.join(this.wikiDir, id), id, dirty, seenKeys, legacy.get(id))
+      );
+      for (const scan of scans) {
+        if (scan.current && scan.current.action !== "Archived") {
+          active.push(scan.current);
+        }
+      }
+    }
+    for (const [id, leg] of legacy.entries()) {
+      if (!managedIds.has(id)) active.push(leg);
+    }
+
+    /** @type {string[]} */
+    const removed = [];
+    for (const key of this._headCache.keys()) {
+      if (!seenKeys.has(key)) {
+        this._headCache.delete(key);
+        removed.push(key);
+      }
+    }
+    this._persistHeadCache(dirty, removed);
+    return { active, managedIds, legacy, alloyDetected };
+  }
+
+  /**
+   * List active (non-Archived, non-quarantined) pages (sync, head-only + cached).
+   * @param {{chatId?: string, projectId?: string, allScopes?: boolean}} [opts]
+   * @returns {Record<string, any>[]}
+   */
+  pages(opts = {}) {
+    const { active } = this._scanHeads();
+    if (opts.allScopes) return active;
+    return active.filter((p) => visible(p, opts.chatId, opts.projectId));
+  }
+
+  /**
+   * Async non-blocking list of active pages plus Alloy detection metadata (single head-only concurrent scan).
+   * @param {{chatId?: string, projectId?: string, allScopes?: boolean}} [opts]
+   * @returns {Promise<{pages: Record<string, any>[], alloyDetected: boolean}>}
+   */
+  async pagesWithMetaAsync(opts = {}) {
+    const { active, alloyDetected } = await this._scanHeadsAsync();
+    const pages = opts.allScopes ? active : active.filter((p) => visible(p, opts.chatId, opts.projectId));
+    return { pages, alloyDetected };
+  }
+
+  /**
+   * Async non-blocking list of active pages (head-only + bounded concurrency + local cache).
+   * @param {{chatId?: string, projectId?: string, allScopes?: boolean}} [opts]
+   * @returns {Promise<Record<string, any>[]>}
+   */
+  async pagesAsync(opts = {}) {
+    return (await this.pagesWithMetaAsync(opts)).pages;
   }
 
   /**
    * Read a page (live head or specific revision), attaching `links`, `missing`, `backlinks`.
+   * Only scans all revisions of the single requested page folder; uses head-only cache for wikilink resolution.
    * @param {string} id
    * @param {{revision?: string, chatId?: string, projectId?: string, allScopes?: boolean, withCurrent?: boolean}} [opts]
    */
   read(id, opts = {}) {
     if (typeof id !== "string" || !ID_RE.test(id)) return null;
-    const { managed, legacy } = this._scanAll();
-    const scan = managed.get(id);
+    const { active, managedIds, legacy } = this._scanHeads();
+    const folderPath = path.join(this.wikiDir, id);
+    const hasManaged = managedIds.has(id) || isRegularDir(folderPath);
     /** @type {Record<string, any> | null} */
     let page = null;
     let currentRevision = "";
     let scopeConflict = false;
 
-    if (scan) {
+    if (hasManaged) {
+      const scan = this._scanFolder(folderPath, id);
       currentRevision = scan.recovery;
       scopeConflict = scan.scopeConflict;
       if (opts.revision) {
@@ -1109,25 +1877,135 @@ class BrainWiki {
     if (!page) return null;
     if (!opts.allScopes && !visible(page, opts.chatId, opts.projectId)) return null;
 
-    // Collect active visible pages for wikilink resolution
-    /** @type {Record<string, any>[]} */
-    const active = [];
-    for (const s of managed.values()) {
-      if (s.current && s.current.action !== "Archived") {
-        if (opts.allScopes || visible(s.current, opts.chatId, opts.projectId)) active.push(s.current);
-      }
-    }
-    for (const [legId, leg] of legacy.entries()) {
-      if (!managed.has(legId) && (opts.allScopes || visible(leg, opts.chatId, opts.projectId))) active.push(leg);
-    }
-
-    const linkInfo = resolveLinks(active, page, { chatId: opts.chatId, projectId: opts.projectId });
+    const visibleActive = opts.allScopes ? active : active.filter((p) => visible(p, opts.chatId, opts.projectId));
+    const linkInfo = resolveLinks(visibleActive, page, { chatId: opts.chatId, projectId: opts.projectId });
     const result = { ...page, ...linkInfo };
     if (opts.withCurrent) {
       result.current_revision = currentRevision;
       result.scope_conflict = scopeConflict;
     }
     return result;
+  }
+
+  /**
+   * Async non-blocking read of a single page (live head or specific revision) with wikilinks.
+   * @param {string} id
+   * @param {{revision?: string, chatId?: string, projectId?: string, allScopes?: boolean, withCurrent?: boolean}} [opts]
+   */
+  async readAsync(id, opts = {}) {
+    if (typeof id !== "string" || !ID_RE.test(id)) return null;
+    const { active, managedIds, legacy } = await this._scanHeadsAsync();
+    const folderPath = path.join(this.wikiDir, id);
+    const hasManaged = managedIds.has(id) || await isRegularDirAsync(folderPath);
+    /** @type {Record<string, any> | null} */
+    let page = null;
+    let currentRevision = "";
+    let scopeConflict = false;
+
+    if (hasManaged) {
+      const scan = await this._scanFolderAsync(folderPath, id);
+      currentRevision = scan.recovery;
+      scopeConflict = scan.scopeConflict;
+      if (opts.revision) {
+        page = scan.revisions.find((r) => r.revision === opts.revision) || null;
+      } else if (scan.current && (opts.allScopes || scan.current.action !== "Archived")) {
+        page = scan.current;
+      }
+    } else if (legacy.has(id)) {
+      const leg = legacy.get(id);
+      if (!opts.revision || opts.revision === "legacy") {
+        page = leg || null;
+        currentRevision = "legacy";
+      }
+    }
+
+    if (!page) return null;
+    if (!opts.allScopes && !visible(page, opts.chatId, opts.projectId)) return null;
+
+    const visibleActive = opts.allScopes ? active : active.filter((p) => visible(p, opts.chatId, opts.projectId));
+    const linkInfo = resolveLinks(visibleActive, page, { chatId: opts.chatId, projectId: opts.projectId });
+    const result = { ...page, ...linkInfo };
+    if (opts.withCurrent) {
+      result.current_revision = currentRevision;
+      result.scope_conflict = scopeConflict;
+    }
+    return result;
+  }
+
+  /**
+   * Async non-blocking timeline history across all pages (or one page ID) with bounded concurrency.
+   * @param {{id?: string, chatId?: string, projectId?: string, allScopes?: boolean}} [opts]
+   */
+  async historyAsync(opts = {}) {
+    this._ensureCacheLoaded();
+    this.issues.clear();
+    const dirty = new Map();
+    const seenKeys = new Set();
+    /** @type {Map<string, Record<string, any>>} */
+    const legacy = new Map();
+    const legacyTasks = [];
+    for (const sub of /** @type {("facts" | "sessions")[]} */ (["facts", "sessions"])) {
+      const dir = path.join(this.root, sub);
+      if (!(await isRegularDirAsync(dir))) continue;
+      let entries;
+      try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { continue; }
+      for (const entry of entries) {
+        if (!entry.name.toLowerCase().endsWith(".md")) continue;
+        legacyTasks.push({ sub, name: entry.name, full: path.join(dir, entry.name) });
+      }
+    }
+    for (const page of await mapConcurrent(legacyTasks, SCAN_CONCURRENCY, (t) =>
+      this._readLegacyFileCachedAsync(t.sub, t.name, t.full, dirty, seenKeys)
+    )) {
+      if (page) legacy.set(page.id, page);
+    }
+
+    /** @type {Map<string, ReturnType<BrainWiki["_scanFolder"]>>} */
+    const managed = new Map();
+    const filterId = opts.id || "";
+    if ((await this._managedAsync(false)) && await isRegularDirAsync(this.wikiDir)) {
+      let entries;
+      try { entries = await fs.promises.readdir(this.wikiDir, { withFileTypes: true }); } catch { entries = []; }
+      const pageIds = entries
+        .filter((e) => ID_RE.test(e.name) && !e.isSymbolicLink() && e.isDirectory() && (!filterId || e.name === filterId))
+        .map((e) => e.name);
+      const scans = await mapConcurrent(pageIds, SCAN_CONCURRENCY, async (id) => {
+        const folderPath = path.join(this.wikiDir, id);
+        const scan = await this._scanFolderAsync(folderPath, id);
+        const leg = legacy.get(id);
+        if (leg && scan.revisions.length) {
+          const imported = scan.revisions.find((r) => r.action === "Imported");
+          if (imported && imported.legacy_digest && imported.legacy_digest !== leg.legacy_digest) {
+            this.issues.set(folderPath, "The legacy Markdown changed after import. Review both copies.");
+          }
+        }
+        return { id, scan };
+      });
+      for (const { id, scan } of scans) managed.set(id, scan);
+    }
+
+    /** @type {Record<string, any>[]} */
+    const rows = [];
+    for (const [id, scan] of managed.entries()) {
+      if (filterId && id !== filterId) continue;
+      for (const rev of scan.revisions) {
+        if (!opts.allScopes && !visible(rev, opts.chatId, opts.projectId)) continue;
+        rows.push({
+          ...rev,
+          action: rev.is_conflict ? `Conflict · ${rev.action}` : rev.action,
+          current_revision: scan.recovery,
+          quarantined: !scan.current && scan.revisions.length > 0,
+        });
+      }
+    }
+    for (const [id, leg] of legacy.entries()) {
+      if (managed.has(id)) continue;
+      if (filterId && id !== filterId) continue;
+      if (!opts.allScopes && !visible(leg, opts.chatId, opts.projectId)) continue;
+      rows.push({ ...leg, current_revision: "legacy", quarantined: false });
+    }
+    rows.sort((a, b) => (b.updated_at < a.updated_at ? -1 : b.updated_at > a.updated_at ? 1 : b.revision.localeCompare(a.revision)));
+    return rows;
   }
 
   /**
@@ -1359,6 +2237,7 @@ class BrainWiki {
         throw err;
       }
       written.push(newPage);
+      this._invalidateHead(pageId);
       input.onAfterPublish?.({ page: newPage });
 
       // Update catalogs (commit point was publishNew; catalog failure does not roll back revision)
@@ -1490,6 +2369,7 @@ class BrainWiki {
         }
         throw err;
       }
+      this._invalidateHead(id);
       try {
         this._updateCatalogs([restored]);
       } catch (err) {
@@ -1513,21 +2393,14 @@ class BrainWiki {
   /** Regenerate `wiki/index.md` and incrementally append (or rebuild) `wiki/log.md`.
    * @param {Record<string, any>[]} [newRevisions] @param {boolean} [forceRebuild] */
   _updateCatalogs(newRevisions = [], forceRebuild = false) {
-    const { managed, legacy } = this._scanAll();
-    /** @type {Record<string, any>[]} */
-    const active = [];
-    for (const scan of managed.values()) {
-      if (scan.current && scan.current.action !== "Archived") active.push(scan.current);
-    }
-    for (const [id, leg] of legacy.entries()) {
-      if (!managed.has(id)) active.push(leg);
-    }
-    active.sort((a, b) => (a.category < b.category ? -1 : a.category > b.category ? 1 : a.title < b.title ? -1 : a.title > b.title ? 1 : 0));
-    const indexText = "# Brain index\n\n" + (active.length ? active.map((p) => this._indexLine(p)).join("\n") + "\n" : "");
-    atomicReplace(path.join(this.wikiDir, "index.md"), indexText);
-
     const logPath = path.join(this.wikiDir, "log.md");
-    if (!forceRebuild && !this.catalogError && isRegularFile(logPath)) {
+    const incremental = !forceRebuild && !this.catalogError && isRegularFile(logPath);
+    if (incremental) {
+      const { active } = this._scanHeads();
+      active.sort((a, b) => (a.category < b.category ? -1 : a.category > b.category ? 1 : a.title < b.title ? -1 : a.title > b.title ? 1 : 0));
+      const indexText = "# Brain index\n\n" + (active.length ? active.map((p) => this._indexLine(p)).join("\n") + "\n" : "");
+      atomicReplace(path.join(this.wikiDir, "index.md"), indexText);
+
       const previous = fs.readFileSync(logPath, "utf8").replace(/\r\n?/g, "\n");
       if (!previous.startsWith("# Brain changes\n")) {
         throw new Error("Damaged change log. Rebuild the Brain catalogs.");
@@ -1543,6 +2416,19 @@ class BrainWiki {
       this.catalogError = "";
       return;
     }
+
+    const { managed, legacy } = this._scanAll();
+    /** @type {Record<string, any>[]} */
+    const active = [];
+    for (const scan of managed.values()) {
+      if (scan.current && scan.current.action !== "Archived") active.push(scan.current);
+    }
+    for (const [id, leg] of legacy.entries()) {
+      if (!managed.has(id)) active.push(leg);
+    }
+    active.sort((a, b) => (a.category < b.category ? -1 : a.category > b.category ? 1 : a.title < b.title ? -1 : a.title > b.title ? 1 : 0));
+    const indexText = "# Brain index\n\n" + (active.length ? active.map((p) => this._indexLine(p)).join("\n") + "\n" : "");
+    atomicReplace(path.join(this.wikiDir, "index.md"), indexText);
 
     /** @type {Record<string, any>[]} */
     const allRevs = [];

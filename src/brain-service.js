@@ -1173,13 +1173,16 @@ class BrainService {
       const s = this.panel.settings?.() || {};
 
       if (action === "overview" || action === "list") {
-        // Trigger local lint lazily when opening Brain view (only if writable & enabled)
-        if (action === "overview" && this.enabled && !this.readOnly) {
-          try { b.queue.queueLint(b.wiki, ctx); } catch { /* non-fatal */ }
-        }
+        const startFolder = this.brainFolder;
         const scopeFilter = String(message.scope || "all");
         const query = String(message.query || "").trim().toLowerCase();
-        const all = b.wiki.pages({ allScopes: true });
+        // Single async head-only concurrent scan (never blocks Extension Host and reuses local head cache).
+        const { pages: all, alloyDetected } = await b.wiki.pagesWithMetaAsync({ allScopes: true });
+        if (this.brainFolder !== startFolder) return;
+        // Trigger local lint lazily using the already-loaded pages array (zero second scan!).
+        if (action === "overview" && this.enabled && !this.readOnly) {
+          try { b.queue.queueLint(all, ctx); } catch { /* non-fatal */ }
+        }
         const pages = all
           .filter((p) => scopeFilter === "all" || p.scope === scopeFilter)
           .filter((p) => !query || `${p.title} ${p.category} ${p.summary} ${p.body}`.toLowerCase().includes(query))
@@ -1199,7 +1202,6 @@ class BrainService {
             };
           });
         const pendingCount = b.queue.list({ status: "pending", limit: 100 }).length;
-        const alloyDetected = b.wiki._managed(false) !== null;
         post({
           ok: true,
           folder: this.brainFolder,
@@ -1227,13 +1229,15 @@ class BrainService {
       }
 
       if (action === "read") {
-        const page = b.wiki.read(String(message.id || ""), {
+        const startFolder = this.brainFolder;
+        const page = await b.wiki.readAsync(String(message.id || ""), {
           revision: message.revision ? String(message.revision) : undefined,
           allScopes: true,
           withCurrent: true,
           chatId: ctx.chatId,
           projectId: ctx.projectId,
         });
+        if (this.brainFolder !== startFolder) return;
         if (!page) { post({ ok: false, error: "Page not found." }); return; }
         post({
           ok: true,
@@ -1290,9 +1294,11 @@ class BrainService {
       }
 
       if (action === "timeline") {
+        const startFolder = this.brainFolder;
         const start = Math.max(0, Number.isInteger(message.start) ? message.start : 0);
         const limit = Math.max(1, Math.min(200, Number.isInteger(message.limit) ? message.limit : 100));
-        const all = b.wiki.history({ allScopes: true });
+        const all = await b.wiki.historyAsync({ allScopes: true });
+        if (this.brainFolder !== startFolder) return;
         const items = all.slice(start, start + limit).map((r) => ({
           id: r.id,
           revision: r.revision,
@@ -1376,7 +1382,7 @@ class BrainService {
         const controller = this._embedAbort = new AbortController();
         try {
           const pinnedEmbed = this._createPinnedEmbedder(controller.signal);
-          const pages = b.wiki.pages({ allScopes: true });
+          const pages = await b.wiki.pagesAsync({ allScopes: true });
           const stats = await b.vectors.embedNow(pages, pinnedEmbed, { signal: controller.signal });
           post({ ok: true, stats, notice: `Embedded ${stats.embedded} new section(s) (${stats.totalSections} total, ${stats.pruned} pruned).` });
         } finally {

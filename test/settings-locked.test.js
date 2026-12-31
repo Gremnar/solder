@@ -95,3 +95,12 @@ test("Settings' locked access switch says the organization's settings couldn't b
   assert.doesNotMatch(/id="sf-access-label">([\s\S]*?)<\/div>/.exec(open.html)?.[1] || "", /class="org"/);
   for (const button of open.fields.filter((f) => f.dataset.sfield === "access")) assert.equal(button.disabled, false);
 });
+
+test("Settings shows a one-click Reload Window button when Brain settings are unregistered or a save requires reload", () => {
+  const mem = drawSettings(settingsState({ tab: "memory", automaticMemory: "off", memoryMissing: false, brainMissing: true, needsReload: true }));
+  assert.match(mem.html, /Some Brain settings aren’t registered yet/);
+  assert.equal((mem.html.match(/data-sact="reloadWindow"/g) || []).length, 1, "one Reload Window button on Memory tab");
+
+  const adv = drawSettings(settingsState({ tab: "advanced", needsReload: true, notice: "Reload needed", noticeKind: "bad" }));
+  assert.equal((adv.html.match(/data-sact="reloadWindow"/g) || []).length, 1, "Reload Window button shown on non-Memory tab when needsReload is set");
+});

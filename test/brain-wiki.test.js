@@ -366,3 +366,107 @@ test("Wire edge cases: UTF-8 fatal decode, numeric-prefix damaged head, non-ASCI
   assert.equal(isoTimestampNs(baseSec + 123_456_400n), "2023-11-14T22:13:20.123456+00:00");
   assert.equal(isoTimestampNs(baseSec + 999_999_600n), "2023-11-14T22:13:21+00:00");
 });
+
+test("BrainWiki validateFolder is side-effect-free for read-only mode and publishNew handles SMB hard-link errors", (t) => {
+  const emptyDir = makeTempDir();
+  const foreignDir = makeTempDir();
+  const smbDir = makeTempDir();
+  t.after(() => {
+    for (const d of [emptyDir, foreignDir, smbDir]) fs.rmSync(d, { recursive: true, force: true });
+  });
+  const roWiki = new BrainWiki(emptyDir, { writable: false });
+  assert.doesNotThrow(() => roWiki.validateFolder(), "empty folder validates without writable mode");
+  assert.equal(fs.existsSync(path.join(emptyDir, "wiki")), false, "validateFolder does not create wiki/ prematurely");
+
+  fs.mkdirSync(path.join(foreignDir, "wiki"), { recursive: true });
+  fs.writeFileSync(path.join(foreignDir, "wiki", "notes.txt"), "foreign\n", "utf8");
+  assert.throws(() => new BrainWiki(foreignDir, { writable: false }).validateFolder(), /not managed by Alloy/i);
+
+  // SMB / network shares often return ENOTSUP or EACCES from CreateHardLinkW while open(wx) succeeds.
+  const origLinkSync = fs.linkSync;
+  t.after(() => { fs.linkSync = origLinkSync; });
+  for (const code of ["ENOTSUP", "EACCES"]) {
+    fs.linkSync = () => {
+      const err = /** @type {any} */ (new Error(`mock ${code}`));
+      err.code = code;
+      throw err;
+    };
+    const w = new BrainWiki(smbDir, { writable: true });
+    const saved = w.save({ title: `SMB ${code}`, body: `Saved under ${code}.`, scope: "global" });
+    assert.ok(saved.id && saved.revision);
+  }
+});
+
+test("Async head-only scan & local SQLite head cache skip historical revisions 1..N-1, avoid re-reads, and invalidate on edit", async (t) => {
+  const brainDir = makeTempDir();
+  const localDir = makeTempDir();
+  t.after(() => {
+    for (const d of [brainDir, localDir]) fs.rmSync(d, { recursive: true, force: true });
+  });
+
+  // Refuse placing brain-cache.sqlite inside brainFolder
+  assert.throws(() => new BrainWiki(brainDir, { localStorage: brainDir }), /never inside/i);
+
+  // Create 3 pages, each with 4 revisions (12 revision files total; 9 are historical 1..3, 3 are heads rev 4)
+  // Writer has no localStorage (simulating another PC / Alloy writing to the shared SMB folder).
+  const writer = new BrainWiki(brainDir, { writable: true });
+  const heads = [];
+  for (let i = 1; i <= 3; i++) {
+    let cur = writer.save({ title: `Page ${i}`, body: `Body ${i} v1`, scope: "global" });
+    for (let v = 2; v <= 4; v++) {
+      cur = writer.save({ id: cur.id, expected: cur.revision, title: `Page ${i}`, body: `Body ${i} v${v}`, scope: "global" });
+    }
+    heads.push(cur);
+  }
+
+  // Track every readFile / readFileSync call against brainDir
+  /** @type {string[]} */
+  const reads = [];
+  const origReadAsync = fs.promises.readFile;
+  const origReadSync = fs.readFileSync;
+  /** @type {any} */ (fs.promises).readFile = async function (p, ...rest) {
+    if (String(p).startsWith(brainDir)) reads.push(path.basename(String(p)));
+    return origReadAsync.call(fs.promises, p, ...rest);
+  };
+  /** @type {any} */ (fs).readFileSync = function (p, ...rest) {
+    if (String(p).startsWith(brainDir)) reads.push(path.basename(String(p)));
+    return origReadSync.call(fs, p, ...rest);
+  };
+  t.after(() => {
+    fs.promises.readFile = origReadAsync;
+    fs.readFileSync = origReadSync;
+  });
+
+  // 1. Cold pagesAsync() reads ONLY the 3 head files (00000004-*.md), NEVER revisions 00000001..00000003!
+  const reader1 = new BrainWiki(brainDir, { writable: false, localStorage: localDir });
+  const firstPages = await reader1.pagesAsync({ allScopes: true });
+  assert.equal(firstPages.length, 3);
+  assert.equal(reads.length, 3, "cold scan reads only the 3 head files");
+  assert.ok(reads.every((name) => name.startsWith("00000004-")), `no historical revisions read: ${reads.join(", ")}`);
+  assert.equal(fs.existsSync(path.join(localDir, "brain-cache.sqlite")), true, "cache DB created in local storage only");
+  assert.equal(fs.existsSync(path.join(brainDir, "brain-cache.sqlite")), false, "cache DB never created in brainFolder");
+
+  // 2. Warm repeat pagesAsync() on SAME instance AND fresh instance (restarted VS Code) makes ZERO readFile calls!
+  reads.length = 0;
+  const secondPages = await reader1.pagesAsync({ allScopes: true });
+  assert.equal(secondPages.length, 3);
+  assert.equal(reads.length, 0, "warm in-memory repeat scan does 0 readFile calls");
+
+  const reader2 = new BrainWiki(brainDir, { writable: false, localStorage: localDir });
+  const restartPages = await reader2.pagesAsync({ allScopes: true });
+  assert.equal(restartPages.length, 3);
+  assert.equal(reads.length, 0, "warm local SQLite cache across restart does 0 readFile calls");
+
+  // 3. Updating 1 page adds revision 5 -> next pagesAsync() reads ONLY that 1 new head file (00000005-*)
+  writer.save({ id: heads[0].id, expected: heads[0].revision, title: "Page 1", body: "Body 1 v5", scope: "global" });
+  reads.length = 0;
+  const afterEdit = await reader2.pagesAsync({ allScopes: true });
+  assert.equal(afterEdit.length, 3);
+  assert.equal(reads.length, 1, "only the 1 updated page head is read");
+  assert.ok(reads[0].startsWith("00000005-"));
+  assert.ok(afterEdit.some((p) => p.id === heads[0].id && p.body === "Body 1 v5"));
+
+  // 4. Explicit historyAsync() still reads all historical revisions cleanly without blocking
+  const history = await reader2.historyAsync({ allScopes: true });
+  assert.equal(history.length, 13, "4+4+5 revisions visible in Timeline historyAsync");
+});

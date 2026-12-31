@@ -588,10 +588,9 @@ class SolderPanel {
       instructions: () => this.instructionsStatusAsync(), openInstructions: () => this.openInstructions(), refreshModels: () => this.refreshModels(),
       onBrainEnabled: async () => { await this.brainService.ensureEndpointConsent(true); this.memoryChanged(); },
       confirmBrainEmbed: () => this.brainService.confirmEmbedConsent(),
-      validateBrainFolder: (/** @type {string} */ folder) => {
+      validateBrainFolder: async (/** @type {string} */ folder) => {
         validateBrainFolderOverlap(folder, this.context.globalStorageUri.fsPath);
-        const w = new BrainWiki(folder, { writable: !readOnly() });
-        w._managed(true);
+        await new BrainWiki(folder, { writable: false }).validateFolderAsync();
       },
       cacheDiscount: () => this.cacheDiscount?.state ?? null,
       visible: () => this.view?.visible !== false }, () => this.post());

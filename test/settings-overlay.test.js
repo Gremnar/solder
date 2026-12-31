@@ -11,19 +11,25 @@ const cfgValues = new Map();
 const infos = [];
 /** @type {(() => Promise<void>) | null} */
 let updateGate = null;
+/** @type {((k: string) => any) | null} */
+let inspectOverride = null;
+/** @type {string[]} */
+const executedCommands = [];
 
 const api = /** @type {any} */ ({
   ConfigurationTarget: { Global: 1 },
-  commands: { async executeCommand() {} },
+  Uri: { file: (/** @type {string} */ p) => ({ fsPath: p, scheme: "file" }) },
+  commands: { async executeCommand(/** @type {string} */ cmd) { executedCommands.push(cmd); } },
   window: {
     showInformationMessage(/** @type {string} */ m) { infos.push(m); },
     showWarningMessage(/** @type {string} */ m) { infos.push(m); },
+    showOpenDialog: async () => undefined,
   },
   workspace: {
     textDocuments: [],
     isTrusted: true,
     getConfiguration: () => ({
-      inspect: (/** @type {string} */ k) => ({ defaultValue: "", globalValue: cfgValues.get(k) }),
+      inspect: (/** @type {string} */ k) => inspectOverride ? inspectOverride(k) : ({ defaultValue: "", globalValue: cfgValues.get(k) }),
       get: (/** @type {string} */ k, /** @type {any} */ fallback) => cfgValues.has(k) ? cfgValues.get(k) : fallback,
       async update(/** @type {string} */ k, /** @type {any} */ v) {
         if (updateGate) await updateGate();
@@ -307,4 +313,68 @@ test("dismissAway clears the finished-chat banner without switching chats, prese
   await panel.onMessage({ type: "dismissAway", id: "chat-d" });
   assert.equal(panel.elsewhere(), null);
   assert.equal(panel.unreadChats.get("chat-d"), "done");
+});
+
+test("Unregistered Solder settings after an in-place update surface Reload Window guidance instead of a generic form error", async (t) => {
+  cfgValues.clear();
+  executedCommands.length = 0;
+  updateGate = null;
+  inspectOverride = null;
+  const origPicker = api.window.showOpenDialog;
+  const { screen } = makeSettings();
+  t.after(() => {
+    updateGate = null;
+    inspectOverride = null;
+    api.window.showOpenDialog = origPicker;
+    screen.close();
+  });
+
+  // Simulate an in-place 0.12.10 -> 0.13.0 update where automaticMemory is registered, but new Brain settings are not yet loaded.
+  inspectOverride = (k) => k === "automaticMemory" ? { defaultValue: false } : undefined;
+  await screen.open("memory");
+  assert.equal(screen.view.memoryMissing, false);
+  assert.equal(screen.view.brainMissing, true);
+
+  // Choosing a Brain folder via picker when VS Code rejects solder.brainFolder as unregistered gives clear reload guidance and does not trap Done.
+  api.window.showOpenDialog = async () => [{ fsPath: "\\\\files.invalid\\share\\brain" }];
+  updateGate = async () => {
+    throw new Error("Unable to write to user settings because solder.brainFolder is not a registered configuration.");
+  };
+  await screen.handle({ action: "pickBrainFolder" });
+  assert.equal(screen.view.needsReload, true);
+  assert.equal(screen.view.noticeKind, "bad");
+  assert.match(screen.view.notice, /solder\.brainFolder/);
+  assert.match(screen.view.notice, /Developer: Reload Window/);
+  assert.doesNotMatch(screen.view.notice, /Correct it or choose Done/);
+  assert.deepEqual(screen.view.rejected, {});
+
+  // Clicking Reload Window invokes workbench.action.reloadWindow.
+  await screen.handle({ action: "reloadWindow" });
+  assert.deepEqual(executedCommands, ["workbench.action.reloadWindow"]);
+
+  // Any other unregistered Brain setting (brainRecall, brainAutoReview, brainEmbed) gets the same reload recovery path.
+  for (const field of ["brainRecall", "brainAutoReview", "brainEmbed"]) {
+    screen.view.needsReload = false;
+    updateGate = async () => {
+      throw new Error(`Unable to write to user settings because solder.${field} is not a registered configuration.`);
+    };
+    await screen.handle({ action: "set", field, value: field === "brainEmbed" ? "on" : "off" });
+    assert.equal(screen.view.needsReload, true);
+    assert.match(screen.view.notice, new RegExp(`solder\\.${field}`));
+    assert.match(screen.view.notice, /close all VS Code windows/i);
+    assert.match(screen.view.notice, /Developer: Reload Window/);
+  }
+
+  // Saving brainFolder successfully surfaces immediate confirmation that existing files were not moved or deleted.
+  updateGate = null;
+  inspectOverride = null;
+  api.window.showOpenDialog = async () => [{ fsPath: "\\\\files.invalid\\share\\brain" }];
+  await screen.handle({ action: "pickBrainFolder" });
+  assert.equal(screen.view.noticeKind, "ok");
+  assert.match(screen.view.notice, /Brain folder saved: \\\\files\.invalid\\share\\brain/);
+  assert.match(screen.view.notice, /not moved or deleted/i);
+
+  // Done closes cleanly without trapping the user on an uncorrectable registration error.
+  await screen.handle({ action: "close" });
+  assert.equal(screen.view, null);
 });

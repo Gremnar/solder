@@ -311,7 +311,7 @@ class Brain {
     this.localStorage = path.resolve(opts.localStorage);
     this.readOnly = !!opts.readOnly;
     this.writable = opts.writable !== false && !this.readOnly;
-    this.wiki = new BrainWiki(this.brainFolder, { writable: this.writable });
+    this.wiki = new BrainWiki(this.brainFolder, { writable: this.writable, localStorage: this.localStorage });
     this.vectors = new BrainVectors(this.localStorage, {
       brainFolder: this.brainFolder,
       endpoint: opts.endpoint || "",
@@ -343,7 +343,7 @@ class Brain {
    * @param {{embedQuery?: (text: string) => Promise<ArrayLike<number>>}} [opts]
    */
   async recall(query, context = {}, opts = {}) {
-    const visiblePages = this.wiki.pages({ chatId: context.chatId, projectId: context.projectId });
+    const visiblePages = await this.wiki.pagesAsync({ chatId: context.chatId, projectId: context.projectId });
     return brainRecall(query, visiblePages, {
       vectors: opts.embedQuery ? this.vectors : undefined,
       embedQuery: opts.embedQuery,
@@ -431,7 +431,7 @@ class Brain {
     const action = String(args.action || "");
     if (action === "index") {
       const start = Math.max(0, Number.isInteger(args.start) ? args.start : 0);
-      const visible = this.wiki.pages({ chatId: context.chatId, projectId: context.projectId })
+      const visible = (await this.wiki.pagesAsync({ chatId: context.chatId, projectId: context.projectId }))
         .sort((a, b) => (b.updated_at < a.updated_at ? -1 : b.updated_at > a.updated_at ? 1 : a.id.localeCompare(b.id)));
       const slice = visible.slice(start, start + INDEX_PAGE_SIZE).map((p) => ({
         id: p.id,
@@ -459,7 +459,7 @@ class Brain {
         throw new Error("Use plain search words without boolean operators (AND, OR, NOT).");
       }
       const start = Math.max(0, Number.isInteger(args.start) ? args.start : 0);
-      const visible = this.wiki.pages({ chatId: context.chatId, projectId: context.projectId });
+      const visible = await this.wiki.pagesAsync({ chatId: context.chatId, projectId: context.projectId });
       const hits = await searchPages(query, visible, {
         vectors: context.embedQuery ? this.vectors : undefined,
         embedQuery: context.embedQuery,
@@ -491,7 +491,7 @@ class Brain {
     }
 
     if (action === "read") {
-      const page = this.wiki.read(args.id, {
+      const page = await this.wiki.readAsync(args.id, {
         revision: args.revision,
         chatId: context.chatId,
         projectId: context.projectId,

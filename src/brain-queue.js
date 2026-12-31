@@ -12,7 +12,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { MAX_BODY, SCOPES, clean, digest, resolveLinks } = require("./brain-wiki.js");
+const { MAX_BODY, SCOPES, clean, digest, resolveLinks, visible } = require("./brain-wiki.js");
 
 const ANCHOR_COUNT = 8;
 const MAX_REASON_CHARS = 300;
@@ -508,13 +508,16 @@ class BrainQueue {
   /**
    * Trigger 4: Local lint for missing `[[links]]` or stale pages (>90 days old).
    * Exact Alloy key: `"lint:" + sha256(JSON.stringify([scope, owner, id, version]))`.
-   * @param {import("./brain-wiki.js").BrainWiki} wiki
+   * Accepts either a `BrainWiki` or an already-loaded pages array to avoid duplicate disk/SMB scans.
+   * @param {import("./brain-wiki.js").BrainWiki | Record<string, any>[]} wikiOrPages
    * @param {{chatId?: string, projectId?: string, nowMs?: number, staleDays?: number}} [opts]
    */
-  queueLint(wiki, opts = {}) {
+  queueLint(wikiOrPages, opts = {}) {
     const nowMs = typeof opts.nowMs === "number" ? opts.nowMs : Date.now();
     const staleMs = (opts.staleDays ?? STALE_DAYS_DEFAULT) * 24 * 60 * 60 * 1000;
-    const active = wiki.pages({ chatId: opts.chatId, projectId: opts.projectId });
+    const active = Array.isArray(wikiOrPages)
+      ? wikiOrPages.filter((p) => visible(p, opts.chatId, opts.projectId))
+      : wikiOrPages.pages({ chatId: opts.chatId, projectId: opts.projectId });
     /** @type {{id: string, pageId: string, reason: string}[]} */
     const queued = [];
 

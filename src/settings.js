@@ -13,6 +13,8 @@ const { EFFORT_LEVELS, effortOf, promptCachingOf, effectiveCacheDiscount, DEFAUL
 const { validScratchRoot } = require("./tools.js");
 const path = require("node:path");
 
+const UNREGISTERED_SETTING_RE = /not (?:a )?registered|unregistered|unknown configuration/i;
+
 class SettingsScreen {
   /**
    * @param {vscode.ExtensionContext} context
@@ -66,7 +68,7 @@ class SettingsScreen {
     const values = await this.values({ opening: true, skipWorkspace: this._activeTab === "memory" });
     if (seq !== this._seq) return;
     this.view = { open: true, tab: validTab, tabSeq: this._tabSeq, skillForm: false, notice: "", noticeKind: "", checking: false, saved: "",
-      rejected: {}, keyDirty: false, ...values, ...extra };
+      rejected: {}, keyDirty: false, needsReload: false, ...values, ...extra };
     // Poll ONLY in-memory Docs indexing/embedding progress while Docs is visible; Skills refreshes on open, tab switch,
     // explicit actions, .md save, and window focus instead of polling network shares every 1.5 s.
     clearInterval(this.timer);
@@ -212,6 +214,7 @@ class SettingsScreen {
       scratchFolder: String(config.get("scratchFolder", "") || ""),
       scratchDefault: path.join(this.context.globalStorageUri.fsPath, "scratch"),
       memoryMissing: config.inspect("automaticMemory")?.defaultValue === undefined && !policy.locked("automaticMemory"),
+      brainMissing: ["brainFolder", "brainRecall", "brainAutoReview", "brainEmbed"].some((name) => config.inspect(name)?.defaultValue === undefined),
       automaticMemory: automaticMemory() ? "on" : "off",
       brainFolder: brainFolder(),
       brainFolderDefault: path.join(this.context.globalStorageUri.fsPath, "brain"),
@@ -273,7 +276,7 @@ class SettingsScreen {
     const view = this.view;
     const action = String(message.action || "");
     if (action === "keyDirty") { view.keyDirty = !!message.dirty; return Promise.resolve(); }
-    if (["set", "docsAbout", "clearScratchFolder", "resetCompactAt", "resetMaxRounds", "moveModel", "removeDocs", "removeSkills", "skillSwitch"].includes(action)) {
+    if (["set", "docsAbout", "clearScratchFolder", "resetBrainFolder", "resetCompactAt", "resetMaxRounds", "moveModel", "removeDocs", "removeSkills", "skillSwitch"].includes(action)) {
       const tab = this._activeTab;
       const run = () => this._handleAction(view, message, tab);
       // Start the first save on this click, even if the screen closes before the next microtask.
@@ -318,15 +321,25 @@ class SettingsScreen {
     const config = solderSettings();
     const save = async (/** @type {string} */ name, /** @type {any} */ value, /** @type {string} */ field, /** @type {any} */ rawValue = value) => {
       const memory = name === "automaticMemory";
-      const reload = "Automatic memory isn’t registered. Run Developer: Reload Window from the Command Palette, then try again.";
+      const reloadNotice = memory
+        ? "Automatic memory isn’t registered yet after updating Solder. Click Reload Window — or close all VS Code windows and reopen VS Code (Developer: Reload Window), then try again."
+        : `Couldn't save solder.${name} because VS Code hasn't loaded Solder's updated settings yet. Click Reload Window — or close all VS Code windows and reopen VS Code (Developer: Reload Window), then try again.`;
+      const failReload = (/** @type {string} */ text) => {
+        if (!current()) return;
+        view.saved = "";
+        view.needsReload = true;
+        this.notice(text, "bad", tab);
+      };
       if (memory) view.saved = "";
       try {
-        if (memory && config.inspect(name)?.defaultValue === undefined) return fail(field, rawValue, reload);
+        if (memory && config.inspect(name)?.defaultValue === undefined) { failReload(reloadNotice); return; }
         await config.update(name, value, vscode.ConfigurationTarget.Global);
-        if (memory && (solderSettings().inspect(name)?.globalValue !== value || automaticMemory() !== value))
-          return fail(field, rawValue, "Automatic memory didn’t change. Check organization policy or run Developer: Reload Window.");
+        if (memory && (solderSettings().inspect(name)?.globalValue !== value || automaticMemory() !== value)) {
+          failReload("Automatic memory didn’t change. Check organization policy or reload the window (Developer: Reload Window).");
+          return;
+        }
       } catch (error) {
-        if (memory && /not (?:a )?registered|unregistered|unknown configuration/i.test(messageOf(error))) return fail(field, rawValue, reload);
+        if (UNREGISTERED_SETTING_RE.test(messageOf(error))) { failReload(reloadNotice); return; }
         fail(field, rawValue, `Couldn't save that setting: ${messageOf(error)}`);
         return;
       }
@@ -338,7 +351,18 @@ class SettingsScreen {
       const nextValues = await this.values({ ...reuse, skipWorkspace: this._activeTab === "memory" });
       if (!current()) return;
       delete view.rejected[field];
-      Object.assign(view, nextValues, { saved: field, notice: "", noticeKind: "", noticeTab: "" });
+      const folderNotice = name === "brainFolder"
+        ? (value
+          ? `Brain folder saved: ${value}. Loading pages… Existing files in your previous folder were not moved or deleted.`
+          : `Brain folder reset to default (${nextValues.brainFolderDefault}). Existing files in your previous folder were not moved or deleted.`)
+        : "";
+      Object.assign(view, nextValues, {
+        saved: field,
+        notice: folderNotice,
+        noticeKind: folderNotice ? "ok" : "",
+        noticeTab: folderNotice ? "memory" : "",
+        needsReload: false,
+      });
       changed();
     };
     switch (action) {
@@ -358,6 +382,7 @@ class SettingsScreen {
         return;
       }
       case "vscodeSettings": await vscode.commands.executeCommand("workbench.action.openSettings", "@ext:gremnar.solder"); return;
+      case "reloadWindow": await vscode.commands.executeCommand("workbench.action.reloadWindow"); return;
       case "set": {
         const field = String(message.field || "");
         const value = message.value;
@@ -469,11 +494,15 @@ class SettingsScreen {
           const chosen = String(value || "").trim();
           if (chosen && !path.isAbsolute(chosen)) { fail(field, value, "Brain folder must be a full path."); return; }
           try {
-            if (chosen) this.hooks.validateBrainFolder?.(chosen);
+            if (chosen) {
+              note("Checking Brain folder…");
+              await this.hooks.validateBrainFolder?.(chosen);
+            }
           } catch (err) {
             fail(field, value, messageOf(err));
             return;
           }
+          if (!current()) return;
           await save("brainFolder", chosen, field, value);
         } else if (field === "notifyWhenAway" && ["on", "off"].includes(value)) {
           await save("notifyWhenAway", value === "on", field, value);
@@ -657,8 +686,12 @@ class SettingsScreen {
           ...(currentFolder ? { defaultUri: vscode.Uri.file(currentFolder) } : {}),
         });
         const chosen = picked?.[0]?.fsPath;
-        if (!chosen) return;
-        try { this.hooks.validateBrainFolder?.(chosen); } catch (err) { note(messageOf(err), "bad"); return; }
+        if (!chosen || !current()) return;
+        try {
+          note("Checking Brain folder…");
+          await this.hooks.validateBrainFolder?.(chosen);
+        } catch (err) { note(messageOf(err), "bad"); return; }
+        if (!current()) return;
         await save("brainFolder", chosen, "brainFolder");
         return;
       }

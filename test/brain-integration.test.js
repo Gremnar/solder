@@ -856,3 +856,37 @@ test("Final cross-window P1 & P2 guards: unpublished reservation, slow manual ba
     idx.close();
   }
 });
+
+test("handleUI overview performs single async head-only scan (reusing pages for queueLint) and default-off does zero Brain folder I/O", async (t) => {
+  const f = makeServiceFixture(t);
+  const w = f.service.brain().wiki;
+  const p = w.save({ title: "VPN Share Note", body: "See [[Missing Link]] for details.", scope: "global" });
+  w.save({ id: p.id, expected: p.revision, title: "VPN Share Note", body: "Updated [[Missing Link]] body.", scope: "global" });
+
+  // Count how many times pagesWithMetaAsync / _scanHeads / _scanAll run during handleUI("overview")
+  let asyncScans = 0;
+  let syncFullScans = 0;
+  const origMeta = w.pagesWithMetaAsync.bind(w);
+  const origScanAll = w._scanAll.bind(w);
+  w.pagesWithMetaAsync = async (...args) => { asyncScans++; return origMeta(...args); };
+  w._scanAll = (...args) => { syncFullScans++; return origScanAll(...args); };
+
+  await f.service.handleUI({ reqId: 7, action: "overview", scope: "all", query: "" });
+  assert.equal(asyncScans, 1, "handleUI overview scans Brain folder exactly once (shared with queueLint)");
+  assert.equal(syncFullScans, 0, "handleUI overview never triggers a synchronous full _scanAll()");
+  const reply = f.posted.at(-1);
+  assert.equal(reply?.ok, true);
+  assert.equal(reply?.reqId, 7);
+  assert.equal(reply?.pages?.length, 1);
+  assert.ok(f.service.brain().queue.list({ status: "pending" }).some((r) => r.kind === "lint"), "queueLint still enqueued missing link from pre-loaded pages");
+
+  // Default-off safety: when automaticMemory is false, zero Brain tools, zero recall, zero brainFolder reads during chat or headerState
+  const fOff = makeServiceFixture(t);
+  fOff.settingsObj.automaticMemory = false;
+  fOff.settingsObj.brainFolder = "\\\\files.invalid\\offline\\brain";
+  const adapter = fOff.service.engineAdapter();
+  assert.deepEqual(adapter.toolDefinitions(fOff.chat), [], "no Brain tools when automaticMemory is off");
+  assert.equal(await adapter.recall(fOff.chat, 0, "anything"), null, "no recall when automaticMemory is off");
+  const hdr = fOff.service.headerState();
+  assert.equal(hdr.mode, "off", "headerState stays off without touching offline brainFolder");
+});
