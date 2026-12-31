@@ -14,7 +14,7 @@
  * - when both windows added turns, both are kept: this window's under the chat's name, the other's as a copy.
  */
 const { ASK, TEXTS } = require("./prompt.js");
-const { ASK_TOOL_NAME, MAX_CARDS, normalizeQuestion, buildRecord, formatSummary } = require("./asks.js");
+const { ASK_TOOL_NAME, MAX_CARDS, clipText, normalizeQuestion, buildRecord, formatSummary } = require("./asks.js");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -671,6 +671,10 @@ class ChatStore {
       const askCount = reply.tool_calls.filter((/** @type {any} */ c) => c?.function?.name === ASK_TOOL_NAME).length;
       const validAskBatch = askCount >= 1 && askCount <= MAX_CARDS
         && reply.tool_calls.every((/** @type {any} */ c, /** @type {number} */ i) => c?.function?.name !== ASK_TOOL_NAME || !!askParsed[i]);
+      const askDisp = reply?.meta?.askDisposition;
+      const canRecoverAsk = askDisp
+        ? askDisp === "eligible"
+        : (validAskBatch && reply?.meta?.finish !== "length" && !reply?.meta?.incomplete && reply?.meta?.lane !== "assist");
       let seenAsk = 0;
       const askNumbers = reply.tool_calls.map((/** @type {any} */ c) => (c?.function?.name === ASK_TOOL_NAME ? ++seenAsk : 0));
       for (let at = chat.messages.length - last - 1; at < reply.tool_calls.length; at++) {
@@ -679,16 +683,17 @@ class ChatStore {
         const changes = pending?.[at];
         if (askCount > 0 && !changes) {
           if (name === ASK_TOOL_NAME) {
-            if (validAskBatch && askParsed[at]) {
+            if (canRecoverAsk && validAskBatch && askParsed[at]) {
               const norm = /** @type {import("./asks.js").NormalizedQuestion} */ (askParsed[at]);
               const record = buildRecord(norm, askNumbers[at], askCount, { status: "interrupted" });
-              const q = norm.question.replace(/\s+/g, " ").trim();
-              const label = q ? "Question: " + (q.length > 80 ? q.slice(0, 79) + "…" : q) : "Question";
+              const q = clipText(norm.question, 80);
+              const label = q ? "Question: " + q : "Question";
               chat.messages.push({ role: "tool", tool_call_id: call.id, content: ASK.interrupted,
                 meta: { name, label, summary: formatSummary(record), failed: true, interrupted: true, ask: record } });
             } else {
-              chat.messages.push({ role: "tool", tool_call_id: call.id, content: ASK.invalid,
-                meta: { name, label: "Question", summary: "Invalid question", failed: true, interrupted: true } });
+              const unavailable = askDisp === "unavailable" || reply?.meta?.lane === "assist";
+              chat.messages.push({ role: "tool", tool_call_id: call.id, content: unavailable ? ASK.unavailable : ASK.invalid,
+                meta: { name, label: "Question", summary: unavailable ? "Question unavailable" : "Invalid question", failed: true, interrupted: true } });
             }
           } else {
             chat.messages.push({ role: "tool", tool_call_id: call.id, content: ASK.pendingSibling,

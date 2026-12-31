@@ -7,7 +7,8 @@
  * requests are parsed into tool_calls before they're stored, and rendered back as tool blocks when sent.
  * The parser is ported from Alloy's, tuned on months of real replies. No vscode here: tested under node.
  */
-const { TOOLS, BRAIN_TOOLS_SPEC, TEXTS, RESULTS, ASSIST, assistText } = require("./prompt.js");
+const { ASK, TOOLS, BRAIN_TOOLS_SPEC, TEXTS, RESULTS, ASSIST, assistText } = require("./prompt.js");
+const { ASK_TOOL_NAME, normalizeQuestion, validRecord } = require("./asks.js");
 /** Combined tool catalog recognized by the Assist text protocol parser. */
 const KNOWN_TOOLS = /** @type {Record<string, any>} */ ({ ...TOOLS, ...BRAIN_TOOLS_SPEC });
 
@@ -52,18 +53,18 @@ function findRequests(text) {
       inside = requestEnd(text, start);
     } else if (PLAIN_TAGS.has(tag) && TOOLISH.test(body)) {
       const tried = attempt(body, true);
-      // A list whose first is a request: the rest are requests too (one that can't be used is said, not dropped).
-      if (tried[0].call) { found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 }))); inside = requestEnd(text, start); }
+      // A list with any readable request: the rest are requests too (one that can't be used is said, not dropped).
+      if (tried.some((t) => t.call)) { found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 || !!/** @type {any} */ (t).unavailableAsk }))); inside = requestEnd(text, start); }
     } else if (CALL_SYNTAX_TAGS.has(tag) && DEFAULT_API_CALL.test(body)) {
       const tried = attempt(body, true);
-      if (tried[0]?.call) { found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 }))); inside = requestEnd(text, start); }
+      if (tried.some((t) => t.call || /** @type {any} */ (t).unavailableAsk)) { found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 || !!/** @type {any} */ (t).unavailableAsk }))); inside = requestEnd(text, start); }
     }
   }
   if (!found.length) {
     const start = trailingStart(text); // unfenced JSON that ends the reply
     if (start !== null) {
       const tried = attempt(text.slice(start));
-      if (tried[0].call) found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 })));
+      if (tried.some((t) => t.call)) found.push(...tried.map((t, n) => ({ start, ...t, tagged: n > 0 || !!/** @type {any} */ (t).unavailableAsk })));
     }
   }
   if (!found.length) {
@@ -630,13 +631,14 @@ function attempt(text, fenced = false) {
   }
 }
 
-/** @param {any} value @returns {{call: {name: string, args: Record<string, any>, salvaged?: boolean} | null, problem: string, unknown?: string}} */
+/** @param {any} value @returns {{call: {name: string, args: Record<string, any>, salvaged?: boolean} | null, problem: string, unknown?: string, unavailableAsk?: boolean}} */
 function toCall(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return { call: null, problem: "the request wasn't a JSON object" };
   if (value.function && typeof value.function === "object") value = value.function; // OpenAI style
   const key = NAME_KEYS.find((k) => typeof value[k] === "string");
   if (!key) return { call: null, problem: "it didn't say which tool to use" };
   const name = canonical(value[key]);
+  if (name === ASK_TOOL_NAME) return { call: null, problem: `there's no tool called '${value[key]}'`, unknown: String(value[key]), unavailableAsk: true };
   if (name === "delegate" || !Object.hasOwn(KNOWN_TOOLS, name)) return { call: null, problem: `there's no tool called '${value[key]}'`, unknown: String(value[key]) };
   let args = ARGUMENT_KEYS.map((k) => value[k]).find((v) => v !== undefined && v !== "");
   if (typeof args === "string") { try { args = decode(args); } catch { args = undefined; } }
@@ -660,11 +662,24 @@ function toCall(value) {
  * A reply's requests: the readable ones before the first that can't be read (whose problem is returned), whether any
  * request was found, and the visible text (what comes before the first request).
  * @param {string} reply @param {{cutOff?: boolean}} [options] cut off at the length limit: a salvaged last call may be missing its end
- * @returns {{calls: {name: string, args: Record<string, any>, salvaged?: boolean}[], problem: string, unknown: string, found: boolean, visible: string, after: number}}
+ * @returns {{calls: {name: string, args: Record<string, any>, salvaged?: boolean}[], problem: string, unknown: string, unavailableAsk?: boolean, found: boolean, visible: string, after: number}}
  *   after: how many requests came after the one that couldn't be read (none of them run: a later one may rely on it)
  */
 function parseReply(reply, { cutOff = false } = {}) {
   const found = findRequests(String(reply || ""));
+  const visible = found.length ? String(reply).slice(0, found[0].start).trimEnd() : String(reply || "");
+  // Never execute any sibling tool call in an Assist reply that also attempts `ask_user` (any order or mixed array).
+  if (found.some((r) => /** @type {any} */ (r).unavailableAsk)) {
+    return {
+      calls: [],
+      problem: ASK.unavailable,
+      unknown: ASK_TOOL_NAME,
+      unavailableAsk: true,
+      found: true,
+      visible,
+      after: Math.max(0, found.length - 1),
+    };
+  }
   /** @type {{name: string, args: Record<string, any>, salvaged?: boolean}[]} */
   const calls = [];
   let problem = "";
@@ -689,7 +704,6 @@ function parseReply(reply, { cutOff = false } = {}) {
     const k = c.name + stableJson(c.args); // every level kept (a replacer array would drop nested keys)
     return !seen.has(k) && seen.add(k);
   });
-  const visible = found.length ? String(reply).slice(0, found[0].start).trimEnd() : String(reply || "");
   return { calls: unique, problem, unknown, found: found.length > 0, visible, after };
 }
 
@@ -908,8 +922,31 @@ function assistResult(text) {
   }).join("\n");
 }
 
+/** Render a historical `ask_user` call as plain prose so Tool-to-Assist replay never teaches unavailable tool syntax. @param {any} call */
+function askCallNote(call) {
+  let q = "";
+  try { q = normalizeQuestion(JSON.parse(call?.function?.arguments || "{}"))?.question || ""; } catch { /* ignore */ }
+  return q ? `Clarifying question asked: ${q}` : "Clarifying question asked.";
+}
+
+/** Render a persisted `meta.ask` decision in plain first-person prose for Assist carry-over. @param {import("./asks.js").AskRecord} rec */
+function askResultNote(rec) {
+  const q = String(rec.question ?? "");
+  if (rec.status === "answered") {
+    const labels = (rec.selected || []).map((i) => rec.options[i]).filter(Boolean);
+    const rawText = typeof rec.text === "string" ? rec.text : "";
+    const hasText = rawText.trim().length > 0;
+    const parts = [...labels, ...(hasText ? [rawText] : [])];
+    return `My answer to "${q}": ${parts.join(" · ")}`;
+  }
+  if (rec.status === "skipped") return `I skipped the clarifying question "${q}".`;
+  if (rec.status === "cancelled") return `The clarifying question "${q}" was cancelled.`;
+  return `The clarifying question "${q}" was interrupted before I answered.`;
+}
+
 /** A stored tool call as the ```tool block the model would have written. @param {any} call */
 function requestBlock(call) {
+  if (call?.function?.name === ASK_TOOL_NAME) return askCallNote(call);
   /** @type {Record<string, any>} */
   let args = {};
   try { args = JSON.parse(call.function.arguments || "{}"); } catch { /* shown as it was */ }
@@ -966,7 +1003,14 @@ function carryPieces(chat, resultText, current, from = 0) {
       // Requests of the same reply that couldn't be used are said after the results, in place of the closing line.
       const unread = batch[batch.length - 1].meta?.unread;
       const label = (/** @type {any} */ t) => t.meta?.label || t.meta?.name || "that request";
-      const one = (/** @type {any} */ t, /** @type {string} */ text, /** @type {boolean} */ closing) => resultMessage(label(t), assistResult(text), !!t.meta?.failed, closing);
+      const one = (/** @type {any} */ t, /** @type {string} */ text, /** @type {boolean} */ closing) => {
+        if (validRecord(t.meta?.ask)) {
+          const note = askResultNote(t.meta.ask);
+          const extra = t.meta?.steer ? `\n\n${assistResult(TEXTS.steer(t.meta.steer))}` : "";
+          return note + extra + (closing ? `\n\n${ASSIST.resultClosing}` : "");
+        }
+        return resultMessage(label(t), assistResult(text), !!t.meta?.failed, closing);
+      };
       const all = (/** @type {string[]} */ texts) => {
         const body = batch.map((t, n) => one(t, texts[n], n === batch.length - 1 && !unread)).join("\n\n");
         return unread ? `${body}\n\n${unread}` : body;

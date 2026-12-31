@@ -296,10 +296,12 @@ function validRecord(record) {
   return true;
 }
 
-/** Collapse whitespace for compact single-line display and clip to `max` chars. @param {string} text @param {number} max */
-function compactLine(text, max) {
+/** Collapse whitespace for compact single-line display and clip to at most `max` Unicode codepoints (never splitting surrogate pairs). @param {string} text @param {number} max */
+function clipText(text, max) {
   const clean = String(text || "").replace(/\s+/g, " ").trim();
-  return clean.length > max ? clean.slice(0, max - 1).trimEnd() + "…" : clean;
+  const cps = Array.from(clean);
+  if (cps.length <= max) return clean;
+  return cps.slice(0, Math.max(0, max - 1)).join("").trimEnd() + "…";
 }
 
 /**
@@ -326,23 +328,25 @@ function formatOutcome(record) {
  * @returns {string}
  */
 function formatSummary(record) {
-  const q = compactLine(record.question, 140);
-  const outcome = compactLine(formatOutcome(record), 140);
+  const q = clipText(record.question, 140);
+  const outcome = clipText(formatOutcome(record), 140);
   return `${q} — ${outcome}`;
 }
 
 /**
- * Concise verbatim history line for compaction `transcriptOf()`.
+ * Verbatim history block for compaction `transcriptOf()` (preserves original question text and raw outer answer whitespace).
  * @param {AskRecord} record
  * @returns {string}
  */
 function formatHistoryLine(record) {
-  const q = String(record.question || "").replace(/\s+/g, " ").trim();
+  const q = String(record.question ?? "");
   if (record.status === "answered") {
     const labels = (record.selected || []).map((i) => record.options[i]).filter(Boolean);
-    const text = String(record.text || "").trim();
-    const parts = [...labels, ...(text ? [text] : [])];
-    return `Question: ${q}\nAnswer: ${parts.join(" · ")}`;
+    const rawText = typeof record.text === "string" ? record.text : "";
+    const hasText = rawText.trim().length > 0;
+    if (labels.length && hasText) return `Question: ${q}\nSelected: ${labels.join(" · ")}\nAnswer: ${rawText}`;
+    if (labels.length) return `Question: ${q}\nAnswer: ${labels.join(" · ")}`;
+    return `Question: ${q}\nAnswer: ${rawText}`;
   }
   if (record.status === "skipped") return `Question: ${q}\nAnswer: Skipped`;
   if (record.status === "cancelled") return `Question: ${q}\nAnswer: Cancelled`;
@@ -362,6 +366,7 @@ module.exports = {
   TOOL_DEF,
   codepointLength,
   validText,
+  clipText,
   normalizeQuestion,
   canonicalKey,
   validateAnswer,

@@ -18,7 +18,7 @@ const { Cancelled, sessionId } = require("./gateway.js");
 const { testFiles, testArgsProblem } = require("./test-runner.js");
 const { validCommand, commandProblem, normalizeExplanation } = require("./command-runner.js");
 const { ASK, BRAIN_TOOL_NAMES, BRAIN_TOOLS_SPEC, brainToolDefinitions, TESTS, testSystem, RUN, runSystem, READ_ONLY, SUBAGENT, COORDINATION, TEXTS, TOOLS, RESULTS, ASSIST, timeNote, toolDefinitions, assistText } = require("./prompt.js");
-const { ASK_TOOL_NAME, MAX_CARDS, normalizeQuestion, canonicalKey, validateAnswer, formatToolOutput, buildRecord, validRecord, formatSummary, formatHistoryLine } = require("./asks.js");
+const { ASK_TOOL_NAME, MAX_CARDS, clipText, normalizeQuestion, canonicalKey, validateAnswer, formatToolOutput, buildRecord, validRecord, formatSummary, formatHistoryLine } = require("./asks.js");
 const coordination = require("./coordination.js");
 const { normalizeLockPath } = require("./runs.js");
 const { automaticWorkers, scopesOverlap, delegateMode, MAX_REPORT_CHARS, WORKER_PROMPT_BUDGET } = require("./subagents.js");
@@ -202,6 +202,8 @@ class Engine {
     this.now = now;
     /** @type {Map<string, (decision: {decision: string, note?: string, remember?: boolean, selected?: number[], text?: string}) => void>} */
     this.approvals = new Map();
+    /** Durable checkpoint promises for active `ask_user` cards keyed by approval ID. @type {Map<string, Promise<{ok: boolean, error?: string}>>} */
+    this.approvalSettled = new Map();
     /** Per-turn set of canonicalized skipped `ask_user` keys to suppress duplicate re-asks in the same turn. @type {Set<string>} */
     this.skippedQuestions = new Set();
     /** @type {{id:string, name:string} | undefined} */
@@ -394,6 +396,11 @@ class Engine {
     if (resolve) { this.approvals.delete(id); resolve(decision); }
   }
 
+  /** Wait for an active `ask_user` card's durable checkpoint to finish saving before acknowledging the UI. @param {string} id */
+  waitSettled(id) {
+    return this.approvalSettled.get(id) || null;
+  }
+
   /** A new message or changed permission supersedes an execution card without declining the task. */
   withdrawExecution(name = "") {
     const pending = this.pendingExecution;
@@ -536,6 +543,8 @@ class Engine {
     try {
       this._settle(chat, TEXTS.notRunStopped); // a reply that died mid-batch last time
       await start(controller.signal);
+      // Restore skipped `ask_user` keys for the current task (empty on a fresh user message, preserved across Stop/reload + Resume).
+      this.skippedQuestions = skippedAskKeys(chat);
       if (loop) await this._loop(chat, controller.signal);
     } catch (error) {
       stopped = error instanceof Cancelled || controller.signal.aborted;
@@ -564,6 +573,7 @@ class Engine {
       this.busy = false;
       this.controller = null;
       this.approvals.clear();
+      this.approvalSettled.clear();
       this.pendingExecution = undefined;
       if (this.steers.length) {
         // Not delivered (the reply ended without another step): sent as the next message. Not after a Stop, and not
@@ -826,6 +836,18 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         this._title(chat);
         return;
       }
+      // Record exact ask_user batch eligibility/cut-off disposition before the owned batch save so crash/reload
+      // recovery never fabricates interrupted cards for cut-off or ineligible batches.
+      if (assistant.tool_calls?.some((/** @type {any} */ c) => c.function?.name === ASK_TOOL_NAME)) {
+        const eligibleAsk = offeredAsk && !assistLane && !settings.isSubagent && settings.interactive !== false;
+        const askList = assistant.tool_calls.filter((/** @type {any} */ c) => c.function?.name === ASK_TOOL_NAME);
+        const validAsk = eligibleAsk && !interrupted && askList.length >= 1 && askList.length <= MAX_CARDS
+          && askList.every((/** @type {any} */ c) => !parseArguments(ASK_TOOL_NAME, c.function.arguments, false).problem);
+        assistant.meta = {
+          ...assistant.meta,
+          askDisposition: validAsk ? "eligible" : !eligibleAsk ? "unavailable" : "invalid",
+        };
+      }
       // Persist ownership before dispatch, including the gap between a provider
       // changing the file and its first checkpoint.
       beginBatch(chat);
@@ -1003,8 +1025,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     if (!parsed.calls.length && parsed.found) {
       // A request it meant but that can't be used: asked for again (a couple of times), in the user's words.
       if (repairs >= MAX_REPAIRS) { await this._save(chat); throw new Error(ASSIST.gaveUp); }
+      const offeredList = Object.keys(TOOLS).filter((t) => t !== "delegate" && (!settings.readOnly || READ_ONLY.has(t)));
       const text = reply.finishReason === "length" ? ASSIST.cutOff
-        : parsed.unknown ? ASSIST.unknownTool(parsed.unknown, Object.keys(TOOLS).filter((t) => t !== "delegate" && (!settings.readOnly || READ_ONLY.has(t)))) : ASSIST.repair(parsed.problem || "it couldn't be read");
+        : parsed.unavailableAsk ? `${ASK.unavailable} ${ASSIST.unknownTool(ASK_TOOL_NAME, offeredList)}`
+        : parsed.unknown ? ASSIST.unknownTool(parsed.unknown, offeredList) : ASSIST.repair(parsed.problem || "it couldn't be read");
       chat.messages.push({ role: "user", content: text, meta: { typed: "Asked for the tool request again", resume: true, repair: true } });
       await this._save(chat);
       this.emit({ type: "message", chat: chat.id });
@@ -1648,6 +1672,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         let result;
         let content = "";
         let failed = false;
+        /** @type {((res: {ok: boolean, error?: string}) => void) | null} */
+        let finishAck = null;
+        let approvalId = "";
+        let userCommitted = false;
 
         if (signal.aborted) {
           result = { status: "cancelled" };
@@ -1662,15 +1690,17 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           content = formatToolOutput(norm, result);
           failed = false;
         } else {
-          const id = crypto.randomUUID();
+          approvalId = crypto.randomUUID();
+          const settled = new Promise((r) => { finishAck = r; });
+          this.approvalSettled.set(approvalId, settled);
           const asked = Date.now();
           const answer = await new Promise((resolve) => {
-            this.approvals.set(id, resolve);
+            this.approvals.set(approvalId, resolve);
             this.emit({
               type: "approval",
               kind: ASK_TOOL_NAME,
               chat: chat.id,
-              id,
+              id: approvalId,
               callId: call.id,
               name: ASK_TOOL_NAME,
               label,
@@ -1683,8 +1713,25 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             });
           });
           this.waited = (this.waited || 0) + (Date.now() - asked);
-          this.emit({ type: "approval-done", chat: chat.id, id, decision: answer.decision });
-          if (signal.aborted) {
+          this.emit({ type: "approval-done", chat: chat.id, id: approvalId, decision: answer.decision });
+          // Check a valid submitted user decision BEFORE signal.aborted so a decision that won the race
+          // against Stop/dispose is durably committed while only remaining cards cancel.
+          const isSubmitted = answer.decision === "answer" || answer.decision === "skip";
+          const checked = isSubmitted
+            ? validateAnswer(
+                norm,
+                answer.decision,
+                Array.isArray(answer.selected) ? answer.selected : [],
+                typeof answer.text === "string" ? answer.text : "",
+              )
+            : null;
+          if (checked && checked.ok) {
+            userCommitted = true;
+            result = checked.result;
+            if (result.status === "skipped") this.skippedQuestions.add(key);
+            content = formatToolOutput(norm, result);
+            failed = false;
+          } else if (signal.aborted) {
             result = { status: "cancelled" };
             content = ASK.cancelled;
             failed = true;
@@ -1693,22 +1740,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             content = TEXTS.notRunSteered;
             failed = true;
           } else {
-            const checked = validateAnswer(
-              norm,
-              answer.decision,
-              Array.isArray(answer.selected) ? answer.selected : [],
-              typeof answer.text === "string" ? answer.text : "",
-            );
-            if (checked.ok) {
-              result = checked.result;
-              if (result.status === "skipped") this.skippedQuestions.add(key);
-              content = formatToolOutput(norm, result);
-              failed = false;
-            } else {
-              result = { status: "cancelled" };
-              content = ASK.cancelled;
-              failed = true;
-            }
+            result = { status: "cancelled" };
+            content = ASK.cancelled;
+            failed = true;
           }
         }
 
@@ -1728,26 +1762,43 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         };
         chat.messages.push(message);
         added.push(message);
-        // Immediate per-card persistence before presenting card i + 1 (or returning).
-        await this._save(chat);
-        batchDirty = false;
+        // Immediate per-card durable persistence before confirming ask-ack or presenting card i + 1.
+        try {
+          await this._save(chat);
+          batchDirty = false;
+          finishAck?.(userCommitted ? { ok: true } : { ok: false, error: "This question is no longer active." });
+        } catch (err) {
+          if (userCommitted) {
+            chat.messages.pop();
+            added.pop();
+          }
+          finishAck?.({ ok: false, error: err instanceof Error ? err.message : "Could not save your answer." });
+          throw err;
+        } finally {
+          if (approvalId) this.approvalSettled.delete(approvalId);
+        }
         this.emit({ type: "message", chat: chat.id });
       }
     }
 
     const last = added[added.length - 1];
     if (last) {
-      const notes = [];
-      if (roundsLeft <= WRAP_UP_ROUNDS && !signal.aborted) notes.push(TEXTS.wrapUp(roundsLeft));
+      if (roundsLeft <= WRAP_UP_ROUNDS && !signal.aborted) {
+        // Keep round-limit reminders separate from ask_user protocol JSON payloads.
+        last.meta.afterBatchNote = TEXTS.wrapUp(roundsLeft);
+        batchDirty = true;
+      }
       if (this.steers.length && !signal.aborted) {
         const { text, content: steerContent } = this._takeSteer();
-        notes.push(steerContent);
         last.meta.steer = text;
         last.meta.keep = [last.meta.keep, steerContent].filter(Boolean).join("\n\n");
+        const isProtocolJson = !!(last.meta?.ask && (last.meta.ask.status === "answered" || last.meta.ask.status === "skipped"));
+        if (isProtocolJson) {
+          last.meta.afterBatchNote = [last.meta.afterBatchNote, steerContent].filter(Boolean).join("\n\n");
+        } else {
+          last.content += "\n\n" + steerContent;
+        }
         this.emit({ type: "steer-sent", chat: chat.id, text });
-      }
-      if (notes.length) {
-        last.content += "\n\n" + notes.join("\n\n");
         batchDirty = true;
       }
     }
@@ -2137,18 +2188,24 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         const last = request.messages[request.messages.length - 1];
         if (e.empty) {
           // Only after results (not after your own message): on the Assist lane those are inside a user message.
-          const afterResults = request.assist ? chat.messages.at(-1)?.role === "tool"
-            : last.role === "tool" || (isVisualContinuation(chat.messages, chat.messages.length - 1)
+          const lastStored = chat.messages.at(-1);
+          const afterResults = request.assist ? lastStored?.role === "tool"
+            : last.role === "tool" || ((isVisualContinuation(chat.messages, chat.messages.length - 1)
+              || (lastStored?.role === "tool" && !!lastStored?.meta?.afterBatchNote))
               && request.messages.at(-2)?.role === "tool" && last.role === "user");
           if (!e.transient || emptyTried || !afterResults) throw error;
           emptyTried = true;
           const note = request.assist ? assistText(TEXTS.emptyReply) : TEXTS.emptyReply;
-          // A confirmed empty reply after results gets the usual one corrective
-          // note. Keep image parts intact and re-run consent checks on this attempt.
-          const content = Array.isArray(last.content)
-            ? [{ ...last.content[0], text: last.content[0].text + note }, ...last.content.slice(1)]
-            : last.content + note;
-          request = { ...request, messages: [...request.messages.slice(0, -1), { ...last, content }] };
+          // A confirmed empty reply after results gets the usual one corrective note.
+          // Keep image parts intact and never append text onto ask_user protocol JSON payloads.
+          if (!request.assist && last.role === "tool" && lastStored?.role === "tool" && lastStored?.meta?.name === ASK_TOOL_NAME) {
+            request = { ...request, messages: [...request.messages, { role: "user", content: note.trim() }] };
+          } else {
+            const content = Array.isArray(last.content)
+              ? [{ ...last.content[0], text: last.content[0].text + note }, ...last.content.slice(1)]
+              : last.content + note;
+            request = { ...request, messages: [...request.messages.slice(0, -1), { ...last, content }] };
+          }
           this.emit({ type: "retrying", chat: chat.id, why: "empty" });
           continue;
         }
@@ -2465,20 +2522,34 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       const askParsed = calls.map((/** @type {any} */ c) => c.function.name === ASK_TOOL_NAME ? parseArguments(ASK_TOOL_NAME, c.function.arguments, false) : null);
       const askTotal = askParsed.filter(Boolean).length;
       const validAskBatch = askTotal >= 1 && askTotal <= MAX_CARDS && askParsed.every((/** @type {any} */ p) => !p || !p.problem);
+      const askDisp = message.meta?.askDisposition;
+      const canSettleAsk = askDisp
+        ? askDisp === "eligible"
+        : (validAskBatch && message.meta?.finish !== "length" && !message.meta?.incomplete && message.meta?.lane !== "assist");
       let askIndex = 0;
       for (let at = 0; at < calls.length; at++) {
         const call = calls[at];
         const isAsk = call.function.name === ASK_TOOL_NAME;
         if (isAsk) askIndex++;
         if (answered.has(call.id)) continue;
-        if (isAsk && why !== TEXTS.notRunLimit) {
-          const norm = validAskBatch ? askParsed[at]?.args : null;
-          if (norm) {
-            const record = buildRecord(norm, askIndex, askTotal, { status: "cancelled" });
-            chat.messages.push({ role: "tool", tool_call_id: call.id, content: ASK.cancelled, meta: { name: ASK_TOOL_NAME,
-              label: labelOf(ASK_TOOL_NAME, norm), summary: formatSummary(record), failed: true, ask: record } });
-            continue;
+        if (askTotal > 0 && why !== TEXTS.notRunLimit) {
+          if (isAsk) {
+            if (canSettleAsk && validAskBatch && askParsed[at]?.args) {
+              const norm = askParsed[at].args;
+              const record = buildRecord(norm, askIndex, askTotal, { status: "cancelled" });
+              chat.messages.push({ role: "tool", tool_call_id: call.id, content: ASK.cancelled, meta: { name: ASK_TOOL_NAME,
+                label: labelOf(ASK_TOOL_NAME, norm), summary: formatSummary(record), failed: true, ask: record } });
+            } else {
+              const unavailable = askDisp === "unavailable" || message.meta?.lane === "assist";
+              chat.messages.push({ role: "tool", tool_call_id: call.id, content: unavailable ? ASK.unavailable : ASK.invalid,
+                meta: { name: ASK_TOOL_NAME, label: "Question", summary: unavailable ? "Question unavailable" : "Invalid question", failed: true } });
+            }
+          } else {
+            const args = parseArguments(call.function.name, call.function.arguments, false).args;
+            chat.messages.push({ role: "tool", tool_call_id: call.id, content: ASK.pendingSibling, meta: { name: call.function.name,
+              label: labelOf(call.function.name, args), summary: "Not run: " + labelOf(call.function.name, args), failed: true } });
           }
+          continue;
         }
         const args = parseArguments(call.function.name, call.function.arguments, false).args;
         chat.messages.push({ role: "tool", tool_call_id: call.id, content: why, meta: { name: call.function.name,
@@ -2642,6 +2713,9 @@ function outbound(chat, system, imageUrl = image => image?.visual ? null : "", o
         pushUser(`Result of ${foldedAssist.get(message.tool_call_id)}:\n${text}`);
       } else {
         out.push({ role: "tool", tool_call_id: message.tool_call_id, content: text });
+      }
+      if (typeof message.meta?.afterBatchNote === "string" && message.meta.afterBatchNote) {
+        pushUser(message.meta.afterBatchNote);
       }
     }
   }
@@ -3040,6 +3114,21 @@ function taskStart(chat) {
     if (chat.messages[index].role === "user" && !chat.messages[index].meta?.resume) return index;
   }
   return 0;
+}
+
+/** Rebuild per-turn skipped `ask_user` canonical keys from persisted valid skipped records since `taskStart(chat)`. @param {Chat} chat */
+function skippedAskKeys(chat) {
+  /** @type {Set<string>} */
+  const keys = new Set();
+  if (!Array.isArray(chat?.messages) || !chat.messages.length) return keys;
+  const from = taskStart(chat);
+  for (let i = from; i < chat.messages.length; i++) {
+    const m = chat.messages[i];
+    if (m?.role === "tool" && validRecord(m.meta?.ask) && m.meta.ask.status === "skipped") {
+      keys.add(canonicalKey(m.meta.ask));
+    }
+  }
+  return keys;
 }
 
 /** Follow the initiating user message through Resume, compaction and model switches.
@@ -3726,8 +3815,8 @@ function fingerprint(name, args) {
 /** A short label for a step line: "read_file src/a.js". */
 function labelOf(/** @type {string} */ name, /** @type {any} */ args) {
   if (name === ASK_TOOL_NAME) {
-    const q = typeof args?.question === "string" ? args.question.replace(/\s+/g, " ").trim() : "";
-    return q ? `Question: ${q.length > 80 ? q.slice(0, 79) + "…" : q}` : "Question";
+    const q = typeof args?.question === "string" ? clipText(args.question, 80) : "";
+    return q ? `Question: ${q}` : "Question";
   }
   if (name === "run_tests") return (args.scratch ? "Scratch tests" : "Workspace tests") + (args.files ? " · " + args.files.join(", ").slice(0, 120) : "");
   if (name === "run") {
@@ -3856,19 +3945,22 @@ function sizeOf(message, earlier = false, imageUrl) {
  * long the oldest steps go first. @param {Chat} chat @param {number} start @param {number} end @param {number} budget
  */
 function transcriptOf(chat, start, end, budget) {
-  /** @type {{text: string, yours: boolean}[]} */
+  /** @type {{text: string, yours: boolean, askIndex?: number}[]} */
   const parts = [];
   const short = (/** @type {string} */ text, /** @type {number} */ max) =>
     text.length > max ? text.slice(0, Math.floor(max * 0.8)) + "\n…(shortened)…\n" + text.slice(-Math.floor(max * 0.2)) : text;
   if (chat.compaction) parts.push({ text: `(Summary of what came before:)\n${chat.compaction.summary}`, yours: true });
-  // Preserve up to the 5 most recent answered/skipped clarification decisions as high-priority user choices.
-  const recentAskIndices = new Set();
-  for (let i = Math.min(end, chat.messages.length) - 1; i >= start && recentAskIndices.size < MAX_CARDS; i--) {
+  // Collect up to the 5 most recent valid answered/skipped clarification decisions in chronological order.
+  /** @type {number[]} */
+  const recentAskList = [];
+  for (let i = Math.min(end, chat.messages.length) - 1; i >= start && recentAskList.length < MAX_CARDS; i--) {
     const m = chat.messages[i];
     if (m?.role === "tool" && validRecord(m.meta?.ask) && (m.meta.ask.status === "answered" || m.meta.ask.status === "skipped")) {
-      recentAskIndices.add(i);
+      recentAskList.push(i);
     }
   }
+  recentAskList.reverse();
+  const recentAskIndices = new Set(recentAskList);
   const sliced = chat.messages.slice(start, end);
   for (let offset = 0; offset < sliced.length; offset++) {
     const message = sliced[offset];
@@ -3883,8 +3975,9 @@ function transcriptOf(chat, start, end, budget) {
       }
     } else if (message.role === "tool") {
       if (validRecord(message.meta?.ask)) {
-        const keepAsk = recentAskIndices.has(start + offset);
-        parts.push({ text: formatHistoryLine(message.meta.ask), yours: keepAsk });
+        const msgIdx = start + offset;
+        const keepAsk = recentAskIndices.has(msgIdx);
+        parts.push({ text: formatHistoryLine(message.meta.ask), yours: keepAsk, ...(keepAsk ? { askIndex: msgIdx } : {}) });
         if (message.meta?.keep) parts.push({ text: short(message.meta.keep, 4000), yours: true });
         continue;
       }
@@ -3903,14 +3996,37 @@ function transcriptOf(chat, start, end, budget) {
   }
   let text = parts.filter((part, index) => part.text !== "…" || parts[index - 1]?.text !== "…").map((part) => part.text).join("\n\n");
   if (text.length > budget) {
-    // Keep the prior compaction summary when present so multi-compaction chats never lose their foundation.
+    // Keep the prior compaction summary and reserve explicit room for up to the 5 latest verbatim
+    // answered/skipped decisions before allocating remaining budget to the newest turns.
     const prior = chat.compaction && parts[0] ? short(parts[0].text, Math.floor(budget * 0.35)) : "";
+    const hasPrior = !!(prior && text.startsWith(parts[0].text));
     const lead = "…(the earliest part is left out)…\n\n";
-    if (prior && text.startsWith(parts[0].text)) {
-      const tailBudget = Math.max(0, budget - prior.length - lead.length - 2);
-      text = `${prior}\n\n${lead}${text.slice(-tailBudget)}`;
+    let pinnedBlock = "";
+    if (recentAskList.length) {
+      const header = "(Recent clarification decisions:)\n";
+      const lines = recentAskList.map((idx) => formatHistoryLine(chat.messages[idx].meta.ask));
+      const reservedCap = Math.max(0, budget - (hasPrior ? prior.length + 2 : 0));
+      /** @type {string[]} */
+      const keptLines = [];
+      let used = header.length;
+      for (let j = lines.length - 1; j >= 0; j--) {
+        const add = (keptLines.length ? 2 : 0) + lines[j].length;
+        if (used + add <= reservedCap) {
+          keptLines.unshift(lines[j]);
+          used += add;
+        }
+      }
+      if (keptLines.length) pinnedBlock = header + keptLines.join("\n\n");
+    }
+    const restParts = parts.filter((p, idx) => !(hasPrior && idx === 0) && p.askIndex === undefined);
+    const restText = restParts.filter((part, index) => part.text !== "…" || restParts[index - 1]?.text !== "…").map((part) => part.text).join("\n\n");
+    const prefixPieces = [hasPrior ? prior : "", pinnedBlock].filter(Boolean);
+    const prefix = prefixPieces.join("\n\n");
+    if (prefix) {
+      const room = Math.max(0, budget - prefix.length - lead.length - 2);
+      text = room > 0 && restText ? `${prefix}\n\n${lead}${restText.slice(-room)}` : prefix.slice(0, budget);
     } else {
-      text = lead + text.slice(-budget);
+      text = lead + restText.slice(-budget);
     }
   }
   return text;

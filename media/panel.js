@@ -2404,12 +2404,11 @@
   let shownChatMenu = "";
 
   const ASK_MAX_TEXT_CHARS = 2000;
-  /** Per-card unsubmitted drafts surviving chat switches & hide/show: `${chatId}:${cardId}` -> `{selected, text}`. @type {Map<string, {selected: number[], text: string}>} */
+  /** Per-card unsubmitted drafts & pending lock surviving chat switches & hide/show: `${chatId}:${cardId}` -> `{selected, text, submitting, error}`.
+   * @type {Map<string, {selected: number[], text: string, submitting?: boolean, error?: string}>} */
   const askDrafts = new Map();
   let renderedAskKey = "";
-  let askSubmittingKey = "";
   let askStoppedKey = "";
-  let askErrorText = "";
   /** @type {any} */
   let activeAskCard = null;
 
@@ -2422,11 +2421,11 @@
   function updateAskControls() {
     const dock = $("ask-dock");
     if (!dock || !activeAskCard || !renderedAskKey) return;
-    const draft = askDrafts.get(renderedAskKey) || { selected: [], text: "" };
+    const draft = askDrafts.get(renderedAskKey) || { selected: [], text: "", submitting: false, error: "" };
     const cpLen = askCodepoints(draft.text);
     const overLimit = cpLen > ASK_MAX_TEXT_CHARS;
     const hasAnswer = draft.selected.length > 0 || draft.text.trim().length > 0;
-    const busy = askSubmittingKey === renderedAskKey;
+    const busy = !!draft.submitting;
 
     const limitEl = /** @type {HTMLElement | null} */ (dock.querySelector(".ask-limit"));
     if (limitEl) {
@@ -2440,8 +2439,8 @@
     }
     const errEl = /** @type {HTMLElement | null} */ (dock.querySelector(".ask-error"));
     if (errEl) {
-      if (askErrorText) {
-        errEl.textContent = askErrorText;
+      if (draft.error) {
+        errEl.textContent = draft.error;
         errEl.classList.remove("hidden");
       } else {
         errEl.textContent = "";
@@ -2463,15 +2462,17 @@
 
   /** Submit `"answer"` or `"skip"` for the currently mounted `#ask-dock` card. @param {"answer" | "skip"} decision */
   function submitAsk(decision) {
-    if (!activeAskCard || !renderedAskKey || askSubmittingKey === renderedAskKey) return;
-    const draft = askDrafts.get(renderedAskKey) || { selected: [], text: "" };
+    if (!activeAskCard || !renderedAskKey) return;
+    const draft = askDrafts.get(renderedAskKey) || { selected: [], text: "", submitting: false, error: "" };
+    if (draft.submitting) return;
     if (decision === "answer") {
       const cpLen = askCodepoints(draft.text);
       if (cpLen > ASK_MAX_TEXT_CHARS) return;
       if (draft.selected.length === 0 && draft.text.trim().length === 0) return;
     }
-    askSubmittingKey = renderedAskKey;
-    askErrorText = "";
+    draft.submitting = true;
+    draft.error = "";
+    askDrafts.set(renderedAskKey, draft);
     updateAskControls();
     vscode.postMessage({
       type: "decideAsk",
@@ -2503,11 +2504,11 @@
     const chatId = card?.chatId || state?.chat?.id || "";
     const key = card ? `${chatId}:${card.id}` : "";
 
-    // Clean up drafts for the active chat once its run finishes.
-    if (state && !state.busy && state.chat?.id) {
+    // Clean up settled drafts for the viewed chat (when idle, or when another card in this chat is no longer active).
+    if (state?.chat?.id) {
       const prefix = state.chat.id + ":";
       for (const k of [...askDrafts.keys()]) {
-        if (k.startsWith(prefix)) askDrafts.delete(k);
+        if (k.startsWith(prefix) && (!state.busy || k !== key)) askDrafts.delete(k);
       }
     }
 
@@ -2518,8 +2519,6 @@
         dock.textContent = "";
         renderedAskKey = "";
         activeAskCard = null;
-        askSubmittingKey = "";
-        askErrorText = "";
         if (hadFocus && input && typeof input.focus === "function") input.focus();
       }
       if (!card) askStoppedKey = "";
@@ -2536,15 +2535,13 @@
     const hadFocusInDock = dock.contains(document.activeElement);
     renderedAskKey = key;
     activeAskCard = card;
-    askSubmittingKey = "";
-    askErrorText = "";
     askStoppedKey = "";
 
     const existing = askDrafts.get(key);
-    /** @type {{selected: number[], text: string}} */
+    /** @type {{selected: number[], text: string, submitting?: boolean, error?: string}} */
     const draft = existing
-      ? { selected: [...existing.selected], text: existing.text }
-      : { selected: [], text: "" };
+      ? { selected: [...existing.selected], text: existing.text, submitting: !!existing.submitting, error: existing.error || "" }
+      : { selected: [], text: "", submitting: false, error: "" };
     askDrafts.set(key, draft);
 
     dock.textContent = "";
@@ -2615,8 +2612,8 @@
           } else {
             draft.selected = control.checked ? [optIdx] : [];
           }
+          draft.error = "";
           askDrafts.set(key, draft);
-          askErrorText = "";
           updateAskControls();
         });
         const labelSpan = document.createElement("span");
@@ -2646,8 +2643,8 @@
     if (!firstControl) firstControl = ta;
     ta.addEventListener("input", () => {
       draft.text = ta.value;
+      draft.error = "";
       askDrafts.set(key, draft);
-      askErrorText = "";
       resizeAskTextarea(ta);
       updateAskControls();
     });
@@ -2691,8 +2688,6 @@
       askStoppedKey = key;
       renderedAskKey = "";
       activeAskCard = null;
-      askSubmittingKey = "";
-      askErrorText = "";
       askDrafts.delete(key);
       dock.classList.add("hidden");
       dock.textContent = "";
@@ -3056,7 +3051,7 @@
   let chatSearchTimer = null;
 
   /** Tooltip words for a chat row's status dot. @type {Record<string, string>} */
-  const DOT_TITLES = { busy: "Working", waiting: "Waiting for your approval", done: "Finished", error: "Failed" };
+  const DOT_TITLES = { busy: "Working", waiting: "Waiting for your approval", "waiting-ask": "Waiting for your answer", done: "Finished", error: "Failed" };
 
   /** Active chat drag state (shared between the chats dropdown and Projects screen). @type {{id: string, project: string, archived: boolean} | null} */
   let dragChat = null;
@@ -3129,7 +3124,8 @@
 
   /** One chat row in the dropdown (with optional status dot and search match snippet). @param {any} c @param {string} activeId @param {number} now @param {string} [snippet] @param {boolean} [canDrag] */
   function chatRowHtml(c, activeId, now, snippet = "", canDrag = false) {
-    const dot = c.dot && DOT_TITLES[c.dot] ? `<span class="chat-dot ${escape(c.dot)}" title="${DOT_TITLES[c.dot]}" aria-label="${DOT_TITLES[c.dot]}"></span>` : "";
+    const dotClass = c.dot === "waiting-ask" ? "waiting waiting-ask" : c.dot;
+    const dot = c.dot && DOT_TITLES[c.dot] ? `<span class="chat-dot ${escape(dotClass)}" title="${DOT_TITLES[c.dot]}" aria-label="${DOT_TITLES[c.dot]}"></span>` : "";
     const pin = c.pinned ? `<svg class="pin" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 2.5h4l-.5 4 2 2v1h-7v-1l2-2zM8 9.5V14"/></svg>` : "";
     return `<button role="menuitemradio" aria-checked="${c.id === activeId}" tabindex="-1" data-open="${escape(c.id)}" data-pinned="${!!c.pinned}" data-archived="${!!c.archived}" data-project="${escape(c.project || "")}"${canDrag ? ' draggable="true"' : ""} class="${c.id === activeId ? "active" : ""}${snippet ? " has-snippet" : ""}"` +
       ` aria-haspopup="menu" aria-keyshortcuts="Shift+F10">${dot}${pin}<span class="chat-row-body"><span class="chat-row-title">${escape(c.title)}</span>` +
@@ -4268,13 +4264,17 @@
     } else if (message.type === "ask-ack") {
       const ackKey = `${message.chatId || state?.chat?.id || ""}:${message.id || ""}`;
       if (message.ok) {
-        askDrafts.delete(ackKey);
+        // Keep the card locked until the next state advances/clears it, while clearing the draft values.
+        const existing = askDrafts.get(ackKey);
+        if (existing) askDrafts.set(ackKey, { selected: [], text: "", submitting: true, error: "" });
       } else {
-        if (askSubmittingKey === ackKey) askSubmittingKey = "";
-        if (renderedAskKey === ackKey) {
-          askErrorText = String(message.error || "Could not submit your answer.");
-          updateAskControls();
+        const existing = askDrafts.get(ackKey);
+        if (existing) {
+          existing.submitting = false;
+          existing.error = String(message.error || "Could not submit your answer.");
+          askDrafts.set(ackKey, existing);
         }
+        if (renderedAskKey === ackKey) updateAskControls();
       }
     } else if (message.type === "brainFlash") {
       if (state?.brain && message.label) renderBrain(String(message.label));

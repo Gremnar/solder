@@ -161,9 +161,11 @@ test("the rules say there's no shell, and stay small; the tools' own definitions
   assert.match(RULES, /can't run commands/);
   assert.match(RULES, /Never guess what a file says/);
   assert.match(RULES, /don't put your reasoning, drafts or second thoughts in it/);
-  // Every request resends these: keep the rules under ~600 tokens and the tools under ~1,450 (less without docs).
+  // Every request resends these: keep the rules under ~600 tokens, base tools under ~1,450, ASK under ~250, and combined interactive prefix under ~1,700.
   assert.ok(RULES.length / 4 < 600, `RULES is ${Math.ceil(RULES.length / 4)} tokens`);
   assert.ok(JSON.stringify(toolDefinitions()).length / 4 < 1450, `the tool definitions are ${Math.ceil(JSON.stringify(toolDefinitions()).length / 4)} tokens`);
+  assert.ok(JSON.stringify(ASK.tool).length / 4 < 250, `ASK.tool is ${Math.ceil(JSON.stringify(ASK.tool).length / 4)} tokens`);
+  assert.ok(JSON.stringify([...toolDefinitions(), ASK.tool]).length / 4 < 1700, `interactive tools+ask prefix is ${Math.ceil(JSON.stringify([...toolDefinitions(), ASK.tool]).length / 4)} tokens`);
   assert.ok(JSON.stringify(toolDefinitions(false, false)).length < JSON.stringify(toolDefinitions()).length);
   assert.ok(!JSON.stringify(toolDefinitions(false, false)).includes('"docs"'), "no docs folders: no docs argument");
   assert.ok(!toolDefinitions(false, true, false).some((tool) => tool.function.name === "changes"), "no git repo: changes tool omitted");

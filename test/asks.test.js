@@ -17,9 +17,10 @@ const vm = require("node:vm");
 const Module = /** @type {any} */ (require("node:module"));
 
 const asks = require("../src/asks.js");
-const { Engine, pinnedPrefixOf, parseArguments, trim, pruneCompacted, transcriptOf } = require("../src/engine.js");
+const { parseReply, carryPieces } = require("../src/assist.js");
+const { Engine, pinnedPrefixOf, parseArguments, labelOf, outbound, trim, pruneCompacted, transcriptOf } = require("../src/engine.js");
 const { ASK, TEXTS, systemPrompt } = require("../src/prompt.js");
-const { ChatStore, beginBatch } = require("../src/store.js");
+const { ChatStore } = require("../src/store.js");
 const { RunRegistry } = require("../src/runs.js");
 
 const askCall = (/** @type {string} */ id, /** @type {any} */ args) => ({
@@ -115,6 +116,15 @@ test("asks: validateAnswer, formatToolOutput, buildRecord, validRecord, formatSu
   assert.equal(asks.formatSummary(rec2), "Target? — Skipped");
   assert.equal(asks.validRecord({ ...rec1, selected: [9] }), false, "invalid index fails validRecord");
   assert.equal(asks.validRecord({ ...rec2, selected: [0] }), false, "skipped record with selected fails validRecord");
+
+  // Codepoint-safe clipping never splits surrogate pairs (isWellFormed() === true)
+  const boundaryQ = "a".repeat(138) + "😀" + "tail";
+  const boundaryAns = "b".repeat(138) + "😀" + "more";
+  const normEmoji = /** @type {any} */ (asks.normalizeQuestion({ question: boundaryQ }));
+  const recEmoji = asks.buildRecord(normEmoji, 1, 1, { status: "answered", selected: [], text: boundaryAns });
+  const sumEmoji = asks.formatSummary(recEmoji);
+  assert.equal(sumEmoji.isWellFormed(), true, "formatSummary never splits emoji surrogate pair");
+  assert.equal(labelOf("ask_user", { question: "a".repeat(78) + "😀" + "tail" }).isWellFormed(), true, "labelOf never splits emoji surrogate pair");
 });
 
 // ================================================================ 2. Engine lifecycle, batching, stop, steer, compaction
@@ -342,31 +352,42 @@ test("engine: Steer withdraws open & remaining ask cards cleanly and delivers st
   assert.ok(tools[1].meta?.keep);
 });
 
-test("engine: trim and pruneCompacted never stub/strip meta.ask; transcriptOf protects up to 5 recent answered/skipped decisions", () => {
+test("engine: trim and pruneCompacted never stub/strip meta.ask; transcriptOf reserves 5 latest verbatim decisions even under heavy later turns", () => {
   const chat = Engine.newChat();
   chat.messages.push({ role: "user", content: "Start" });
-  const bigNote = "decision detail ".repeat(140); // > STUB_MIN_CHARS (1200)
+  // Valid boundary fixture: 1,920 codepoints (> STUB_MIN_CHARS 1,200 and <= MAX_TEXT_CHARS 2,000)
+  const bigNote = "  " + "decision detail ".repeat(119) + "  ";
   for (let i = 1; i <= 7; i++) {
-    const norm = /** @type {any} */ (asks.normalizeQuestion({ question: `Choice ${i}?`, options: ["Yes", "No"] }));
-    const rec = asks.buildRecord(norm, 1, 1, { status: "answered", selected: [0], text: i === 7 ? bigNote : `ans-${i}` });
-    chat.messages.push({ role: "assistant", content: "", tool_calls: [{ id: `a${i}`, type: "function", function: { name: "ask_user", arguments: JSON.stringify({ question: `Choice ${i}?`, options: ["Yes", "No"] }) } }] });
-    chat.messages.push({ role: "tool", tool_call_id: `a${i}`, content: asks.formatToolOutput(norm, { status: "answered", selected: [0], text: i === 7 ? bigNote : `ans-${i}` }), meta: { name: "ask_user", label: "Question", summary: asks.formatSummary(rec), failed: false, ask: rec } });
+    const norm = /** @type {any} */ (asks.normalizeQuestion({ question: `Choice ${i}?\nLine 2`, options: ["Yes", "No"] }));
+    const res = i === 6 ? /** @type {const} */ ({ status: "skipped" }) : /** @type {const} */ ({ status: "answered", selected: [0], text: i === 7 ? bigNote : `  ans-${i}  ` });
+    const rec = asks.buildRecord(norm, 1, 1, res);
+    assert.equal(asks.validRecord(rec), true, `fixture record ${i} must satisfy validRecord`);
+    chat.messages.push({ role: "assistant", content: "", tool_calls: [{ id: `a${i}`, type: "function", function: { name: "ask_user", arguments: JSON.stringify({ question: norm.question, options: norm.options }) } }] });
+    chat.messages.push({ role: "tool", tool_call_id: `a${i}`, content: asks.formatToolOutput(norm, res), meta: { name: "ask_user", label: "Question", summary: asks.formatSummary(rec), failed: false, ask: rec } });
   }
-  // Add a huge filler read to trigger trim()
+  // Add a huge filler read + 24 large 5,999-char user turns (>96k chars) to stress cold compaction
   chat.messages.push({ role: "user", content: "Next" });
   chat.messages.push({ role: "assistant", content: "", tool_calls: [{ id: "r1", type: "function", function: { name: "read_file", arguments: '{"path":"big.txt"}' } }] });
   chat.messages.push({ role: "tool", tool_call_id: "r1", content: "x".repeat(80_000), meta: { name: "read_file", label: "read_file big.txt", summary: "Read big.txt", failed: false } });
+  for (let t = 0; t < 24; t++) {
+    chat.messages.push({ role: "user", content: `Turn ${t} ` + "u".repeat(5990) });
+    chat.messages.push({ role: "assistant", content: `Reply ${t}` });
+  }
   chat.messages.push({ role: "user", content: "Latest" });
 
   trim(chat, 10_000, { cacheDiscount: "off" });
   const askTools = chat.messages.filter((m) => m.role === "tool" && m.meta?.ask);
   assert.ok(askTools.every((m) => !m.meta?.stub), "trim() never stubs meta.ask");
 
-  // Tight transcriptOf budget drops old non-priority entries, keeps 5 most recent answered/skipped Q&As
-  const transcript = transcriptOf(chat, 0, chat.messages.length, 4500);
+  // Cold compaction budget (96,000) reserves room for the 5 latest verbatim decisions (choices 3..7, including skip & raw outer whitespace)
+  const transcript = transcriptOf(chat, 0, chat.messages.length - 1, 96_000);
+  assert.ok(transcript.length <= 96_000, `transcript (${transcript.length}) fits within budget`);
   for (let i = 3; i <= 7; i++) {
-    assert.match(transcript, new RegExp(`Question: Choice ${i}\\?`), `recent ask ${i} preserved`);
+    assert.ok(transcript.includes(`Question: Choice ${i}?\nLine 2`), `verbatim multiline question ${i} preserved`);
   }
+  assert.ok(transcript.includes("Answer: Skipped"), "skipped decision #6 preserved");
+  assert.ok(transcript.includes("Answer:   ans-5  "), "raw outer whitespace preserved verbatim");
+  assert.ok(transcript.includes(`Answer: ${bigNote}`), "valid boundary 1920-char raw answer preserved verbatim");
 
   // pruneCompacted never truncates meta.ask tool content
   chat.compaction = { through: chat.messages.length, summary: "Summary" };
@@ -374,6 +395,212 @@ test("engine: trim and pruneCompacted never stub/strip meta.ask; transcriptOf pr
   if (longAsk) longAsk.content = "y".repeat(7000);
   pruneCompacted(chat);
   assert.equal(longAsk?.content.length, 7000, "pruneCompacted preserves meta.ask content");
+});
+
+test("assist P1: write-first, ask-first, mixed array block zero sibling writes; plain example stays text; Tool-to-Assist replay omits ask_user tool syntax", async () => {
+  // 1. Plain JSON example control stays visible text (not parsed as a tool request)
+  const plainExample = parseReply('Here is a sample config:\n```json\n{"name":"ask_user","version":"1.0"}\n```\nNothing else.');
+  assert.equal(plainExample.found, false);
+  assert.equal(plainExample.calls.length, 0);
+
+  // 2. Real Assist-lane Engine dispatch: write-first, ask-first, and mixed JSON arrays execute ZERO writes
+  const cases = [
+    {
+      label: "write-first separate blocks",
+      raw: '```tool\n{"tool":"write_file","path":"write-first.txt","content":"changed"}\n```\n```tool\n{"tool":"ask_user","question":"Make the change?"}\n```',
+    },
+    {
+      label: "ask-first separate blocks",
+      raw: '```tool\n{"tool":"ask_user","question":"Make the change?"}\n```\n```tool\n{"tool":"write_file","path":"ask-first.txt","content":"changed"}\n```',
+    },
+    {
+      label: "mixed array write-first",
+      raw: '```json\n[{"tool":"write_file","path":"arr1.txt","content":"changed"},{"tool":"ask_user","question":"Confirm?"}]\n```',
+    },
+    {
+      label: "mixed array ask-first",
+      raw: '```json\n[{"name":"ask_user","question":"Confirm?"},{"name":"write_file","path":"arr2.txt","content":"changed"}]\n```',
+    },
+  ];
+  for (const tc of cases) {
+    const f = engineFixture({
+      settings: { model: "assist-1", toolModels: "^tool-" },
+      script: [
+        { content: tc.raw, calls: [] },
+        { content: "I will ask you in plain text instead.", calls: [] },
+      ],
+    });
+    await f.engine.ask(f.chat, "Change a file");
+    assert.equal(f.ranTools.length, 0, `${tc.label}: ZERO sibling writes executed`);
+    assert.equal(f.events.filter((e) => e.type === "approval").length, 0, `${tc.label}: ZERO cards shown`);
+    assert.equal(f.chat.messages.filter((m) => m.meta?.ask).length, 0, `${tc.label}: ZERO ask records stored`);
+    assert.match(f.requests[1].messages[0].content, /Question unavailable outside live interactive Tool chats/, `${tc.label}: model told ask_user unavailable`);
+  }
+
+  // 3. Tool-to-Assist history replay renders saved ask_user Q&A as plain notes without teaching {"tool":"ask_user"}
+  const chat = Engine.newChat();
+  const norm = /** @type {any} */ (asks.normalizeQuestion({ question: "Pick DB?", options: ["Postgres", "SQLite"] }));
+  const rec = asks.buildRecord(norm, 1, 1, { status: "answered", selected: [0], text: "strict" });
+  chat.messages.push(
+    { role: "user", content: "Build API" },
+    { role: "assistant", content: "Checking DB.", tool_calls: [{ id: "q1", type: "function", function: { name: "ask_user", arguments: JSON.stringify(norm) } }] },
+    { role: "tool", tool_call_id: "q1", content: asks.formatToolOutput(norm, { status: "answered", selected: [0], text: "strict" }), meta: { name: "ask_user", label: "Question", summary: asks.formatSummary(rec), failed: false, ask: rec } },
+    { role: "assistant", content: "Using Postgres." },
+  );
+  const pieces = carryPieces(chat, (m) => m.content, chat.messages.length);
+  const joined = pieces.map((p) => p.content).join("\n");
+  assert.doesNotMatch(joined, /"tool"\s*:\s*"ask_user"/, "replay must not emit ask_user tool JSON");
+  assert.doesNotMatch(joined, /```tool[\s\S]*ask_user/, "replay must not emit fenced ask_user block");
+  assert.match(joined, /Clarifying question asked: Pick DB\?/);
+  assert.match(joined, /My answer to "Pick DB\?": Postgres · strict/);
+});
+
+test("engine P2: exact JSON preserved under finite maxRounds and confirmed empty-reply retry; skip suppression survives Stop + Resume", async () => {
+  // 1. Finite maxRounds=2 (wrapUp reminder) + transient empty reply retry keep role:tool JSON strictly parseable
+  let replyCount = 0;
+  const sentReqs = /** @type {any[]} */ ([]);
+  const chat = Object.assign(Engine.newChat(), { titleSource: "user", title: "JSON Purity" });
+  const engine = new Engine({
+    settings: () => ({ model: "model-a", maxRounds: 2, compactAt: 100_000, cacheDiscount: "off" }),
+    retryDelays: [0, 0],
+    client: {
+      async reply(/** @type {any} */ req) {
+        sentReqs.push(JSON.parse(JSON.stringify(req)));
+        replyCount++;
+        if (replyCount === 1) return { content: "", calls: [askCall("q1", { question: "Env?", options: ["Prod", "Dev"] })], finishReason: "tool_calls" };
+        if (replyCount === 2) {
+          const err = /** @type {any} */ (new Error("empty"));
+          err.empty = true; err.transient = true;
+          throw err;
+        }
+        return { content: "All set.", calls: [], finishReason: "stop" };
+      },
+    },
+    host: { systemPrompt: async () => systemPrompt({ workspace: "C:\\w" }), needsApproval: () => null, runTool: async () => ({ output: "", summary: "" }), save: async () => {} },
+    onEvent: (e) => {
+      if (e.type === "approval") setImmediate(() => engine.decide(e.id, { decision: "answer", selected: [1], text: "" }));
+    },
+  });
+  await engine.ask(chat, "Deploy");
+  assert.equal(sentReqs.length, 3, "initial + empty + empty retry");
+  for (const req of [sentReqs[1], sentReqs[2]]) {
+    const toolMsg = req.messages.find((/** @type {any} */ m) => m.role === "tool" && m.tool_call_id === "q1");
+    assert.deepEqual(JSON.parse(toolMsg.content), { status: "answered", selected: ["Dev"], text: "" }, "role:tool content stays strictly valid JSON");
+  }
+  assert.match(sentReqs[1].messages.at(-1).content, /1 more reply with tool calls left/, "wrapUp reminder delivered separately");
+  assert.match(sentReqs[2].messages.at(-1).content, /came back empty/, "empty-reply corrective note delivered separately");
+
+  // 2. Skip Q0 -> Stop on Q1 -> Resume (simulating reload with fresh Engine) -> identical Q0 stays suppressed; fresh user message resets
+  const shown = /** @type {string[]} */ ([]);
+  const rChat = Object.assign(Engine.newChat(), { titleSource: "user", title: "Resume Skip" });
+  const makeRun = (/** @type {any[]} */ script, /** @type {(e: any, eng: Engine) => void} */ onApp) => {
+    const eng = new Engine({
+      settings: () => ({ model: "model-a", maxRounds: 10, compactAt: 100_000 }),
+      retryDelays: [0, 0],
+      client: {
+        async reply() {
+          const step = script.shift() || { content: "Done", calls: [] };
+          return { content: step.content ?? "", calls: step.calls ?? [], finishReason: step.calls?.length ? "tool_calls" : "stop" };
+        },
+      },
+      host: { systemPrompt: async () => systemPrompt({ workspace: "C:\\w" }), needsApproval: () => null, runTool: async () => ({ output: "", summary: "" }), save: async () => {} },
+      onEvent: (e) => { if (e.type === "approval") { shown.push(e.question); onApp(e, eng); } },
+    });
+    return eng;
+  };
+  await makeRun(
+    [{ calls: [askCall("a1", { question: "Q0?" }), askCall("a2", { question: "Q1?" })] }],
+    (e, eng) => setImmediate(() => { if (e.index === 1) eng.decide(e.id, { decision: "skip", selected: [], text: "" }); else eng.stop(); }),
+  ).ask(rChat, "Start turn");
+  assert.deepEqual(shown, ["Q0?", "Q1?"]);
+
+  // Fresh Engine instance (as after reload) resuming the same turn: Q0 is suppressed without showing a card!
+  await makeRun(
+    [{ calls: [askCall("a3", { question: "  Q0?  " })] }, { content: "Resumed ok." }],
+    (e, eng) => setImmediate(() => eng.decide(e.id, { decision: "answer", selected: [], text: "unexpected" })),
+  ).resume(rChat);
+  assert.deepEqual(shown, ["Q0?", "Q1?"], "Q0 suppressed across Stop/reload + Resume in same turn");
+  assert.equal(rChat.messages.find((m) => m.tool_call_id === "a3")?.content, '{"status":"skipped"}');
+
+  // Fresh user turn resets skip suppression -> Q0 is shown again
+  await makeRun(
+    [{ calls: [askCall("a4", { question: "Q0?" })] }, { content: "Fresh ok." }],
+    (e, eng) => setImmediate(() => eng.decide(e.id, { decision: "answer", selected: [], text: "now yes" })),
+  ).ask(rChat, "New turn");
+  assert.deepEqual(shown, ["Q0?", "Q1?", "Q0?"], "new user turn resets duplicate-skip suppression");
+});
+
+test("engine + panel P2: winning decideAsk commits before same-turn Stop and confirms ask-ack only after durable save (failed save returns ok:false)", async () => {
+  // 1. Winning decision committed before immediate Stop in same JS turn; card 2 cancelled
+  let saveCalls = 0;
+  let ackedAtSaveCount = -1;
+  let failNextSave = false;
+  const chat = Object.assign(Engine.newChat(), { id: "race-chat", titleSource: "user", title: "Race" });
+  const events = /** @type {any[]} */ ([]);
+  const engine = new Engine({
+    settings: () => ({ model: "model-a", maxRounds: 5, compactAt: 100_000 }),
+    retryDelays: [0, 0],
+    client: {
+      async reply() {
+        return { calls: [askCall("q1", { question: "First?" }), askCall("q2", { question: "Second?" })], content: "", finishReason: "tool_calls" };
+      },
+    },
+    host: {
+      systemPrompt: async () => systemPrompt({ workspace: "C:\\w" }),
+      needsApproval: () => null,
+      runTool: async () => ({ output: "", summary: "" }),
+      save: async () => {
+        await new Promise((r) => setTimeout(r, 15));
+        if (failNextSave) { failNextSave = false; throw new Error("disk full"); }
+        saveCalls++;
+      },
+    },
+    onEvent: (e) => {
+      events.push(e);
+      if (e.type === "approval" && e.index === 1) {
+        const settled = engine.waitSettled(e.id);
+        engine.decide(e.id, { decision: "answer", selected: [], text: "saved-answer" });
+        engine.stop(); // Immediate Stop in same JS turn!
+        settled?.then((res) => {
+          assert.equal(res.ok, true);
+          ackedAtSaveCount = saveCalls;
+        });
+      }
+    },
+  });
+  await engine.ask(chat, "Go");
+  assert.ok(ackedAtSaveCount >= 1, "ask-ack resolved only AFTER durable save");
+  const tools = chat.messages.filter((m) => m.role === "tool");
+  assert.equal(tools.length, 2);
+  assert.equal(tools[0].meta?.ask?.status, "answered", "card 1 winning decision committed despite immediate Stop");
+  assert.equal(tools[0].content, '{"status":"answered","selected":[],"text":"saved-answer"}');
+  assert.equal(tools[1].meta?.ask?.status, "cancelled", "card 2 cancelled");
+
+  // 2. Durable save failure resolves waitSettled with ok:false and rolls back unsaved tool message
+  const chatFail = Object.assign(Engine.newChat(), { id: "fail-chat", titleSource: "user", title: "SaveFail" });
+  let failAck = /** @type {any} */ (null);
+  const eng2 = new Engine({
+    settings: () => ({ model: "model-a", maxRounds: 5, compactAt: 100_000 }),
+    retryDelays: [0, 0],
+    client: { async reply() { return { calls: [askCall("f1", { question: "Save?" })], content: "", finishReason: "tool_calls" }; } },
+    host: {
+      systemPrompt: async () => systemPrompt({ workspace: "C:\\w" }),
+      needsApproval: () => null,
+      runTool: async () => ({ output: "", summary: "" }),
+      save: async () => { if (failNextSave) { failNextSave = false; throw new Error("disk full"); } },
+    },
+    onEvent: (e) => {
+      if (e.type === "approval") {
+        failNextSave = true;
+        const settled = eng2.waitSettled(e.id);
+        eng2.decide(e.id, { decision: "answer", selected: [], text: "keep-draft" });
+        settled?.then((r) => { failAck = r; });
+      }
+    },
+  });
+  await eng2.ask(chatFail, "Go");
+  assert.equal(failAck?.ok, false, "failed durable save produces ok:false ack");
+  assert.match(String(failAck?.error || ""), /disk full/);
 });
 
 // ================================================================ 3. Store reload recovery & search
@@ -429,6 +656,29 @@ test("store: view() recovers interrupted valid ask_user batch cleanly without un
   const tools2 = viewed2.messages.filter((/** @type {any} */ m) => m.role === "tool");
   assert.equal(tools2.length, 6);
   assert.ok(tools2.every((/** @type {any} */ m) => m.meta.ask === undefined && m.content === ASK.invalid));
+
+  // Cut-off (askDisposition:"invalid") and ineligible (askDisposition:"unavailable") with 2 syntactically valid questions:
+  // crash recovery must NEVER fabricate interrupted meta.ask records!
+  for (const [disp, expectedContent] of [["invalid", ASK.invalid], ["unavailable", ASK.unavailable]]) {
+    const c = Engine.newChat();
+    c.batchOwner = { pid: 99999999, id: "2".repeat(32), guard: "process" };
+    c.messages.push(
+      { role: "user", content: "Help" },
+      {
+        role: "assistant",
+        content: "",
+        meta: { askDisposition: disp },
+        tool_calls: [
+          { id: "v1", type: "function", function: { name: "ask_user", arguments: JSON.stringify({ question: "Q1?" }) } },
+          { id: "v2", type: "function", function: { name: "ask_user", arguments: JSON.stringify({ question: "Q2?" }) } },
+        ],
+      },
+    );
+    const recovered = store.view(c);
+    const recoveredTools = recovered.messages.filter((/** @type {any} */ m) => m.role === "tool");
+    assert.equal(recoveredTools.length, 2, disp);
+    assert.ok(recoveredTools.every((/** @type {any} */ m) => m.meta.ask === undefined && m.content === expectedContent), disp);
+  }
 });
 
 // ================================================================ 4. Panel host isolation, privacy & items projection
@@ -520,7 +770,9 @@ test("panel: cross-kind approval isolation, chatId guard, read-only allowed, pri
   assert.equal(away?.waiting, true);
   assert.equal(away?.waitingKind, "ask");
   assert.equal(JSON.stringify(away).includes("OTHER_CHAT_SECRET_Q"), false, "elsewhere leaks no question text");
-  assert.equal(panel.chatDot(chatB.id), "waiting");
+  assert.equal(panel.chatDot(chatB.id), "waiting-ask", "question wait distinguishes chat dot from approval wait");
+  runA.approvals = runA.approvals.filter((/** @type {any} */ a) => a.id === "cmd-1");
+  assert.equal(panel.chatDot(chatA.id), "waiting", "command approval wait keeps waiting dot");
   panel.notifyAway("ask", chatB.id, chatB.title);
   assert.ok(notifications.some((n) => n === 'Solder is waiting for your answer in "Beta".'));
   assert.ok(notifications.every((n) => !n.includes("OTHER_CHAT_SECRET_Q")));
@@ -808,16 +1060,32 @@ test("webview: #ask-dock keyed stability, drafts across chat switch, Escape no-o
   assert.deepEqual(JSON.parse(JSON.stringify(askMsgs[0])), { type: "decideAsk", id: "card-1", chatId: "c1", decision: "answer", selected: [0], text: "final note" });
   assert.equal(cardNode2.querySelector('[data-ask-action="submit"]').disabled, true, "double-submit lock active");
 
+  // Per-card submit lock persists across switching to c2 and back to c1 while ack is in flight!
+  emitMessage(makeState("c2", [], false));
+  emitMessage(makeState("c1", [xssCard], true));
+  const cardNode3 = dock.children[0];
+  assert.equal(cardNode3.querySelector('[data-ask-action="submit"]').disabled, true, "submit lock survives chat switch while ack pending");
+  cardNode3.querySelector(".ask-text").dispatch("keydown", { key: "Enter", ctrlKey: true, isComposing: false });
+  assert.equal(sent.filter((m) => m.type === "decideAsk").length, 1, "cannot double-submit after switching back");
+
   // Host rejects via ask-ack ok:false -> unlocks controls and preserves draft
   emitMessage({ type: "ask-ack", id: "card-1", chatId: "c1", ok: false, error: "Try again" });
-  assert.equal(cardNode2.querySelector('[data-ask-action="submit"]').disabled, false, "unlocked after error ack");
-  assert.equal(cardNode2.querySelector(".ask-error").textContent, "Try again");
-  assert.equal(ta2.value, "final note", "draft preserved on error");
+  assert.equal(cardNode3.querySelector('[data-ask-action="submit"]').disabled, false, "unlocked after error ack");
+  assert.equal(cardNode3.querySelector(".ask-error").textContent, "Try again");
+  assert.equal(cardNode3.querySelector(".ask-text").value, "final note", "draft preserved on error");
 
   // Stop button immediately hides dock and posts stop
-  cardNode2.querySelector('[data-ask-action="stop"]').dispatch("click");
+  cardNode3.querySelector('[data-ask-action="stop"]').dispatch("click");
   assert.equal(dock.classList.contains("hidden"), true);
   assert.equal(sent.filter((m) => m.type === "stop").length, stopsBefore + 1);
+
+  // Waiting-ask chat row dot says "Waiting for your answer" with zero question text
+  const askDotRow = solder.chatRowHtml({ id: "c1", title: "Alpha", updated: 0, dot: "waiting-ask" }, "c2", 1000);
+  assert.match(askDotRow, /class="chat-dot waiting waiting-ask"/);
+  assert.match(askDotRow, /title="Waiting for your answer"/);
+  assert.match(askDotRow, /aria-label="Waiting for your answer"/);
+  const approvalDotRow = solder.chatRowHtml({ id: "c1", title: "Alpha", updated: 0, dot: "waiting" }, "c2", 1000);
+  assert.match(approvalDotRow, /title="Waiting for your approval"/);
 
   // Collapsed <details class="ask-history"> rendering & XSS escaping
   const html = solder.askHistoryHtml({

@@ -4605,12 +4605,21 @@ class SolderPanel {
           ack(false, checked.error);
           return;
         }
-        ack(true);
+        const settled = run.engine.waitSettled?.(id) || null;
         run.engine.decide(id, {
           decision: message.decision,
           selected: checked.result.status === "answered" ? checked.result.selected : [],
           text: checked.result.status === "answered" ? checked.result.text : "",
         });
+        if (settled) {
+          const outcome = await settled.catch((/** @type {any} */ err) => ({
+            ok: false,
+            error: err instanceof Error ? err.message : "Could not save your answer.",
+          }));
+          ack(!!outcome?.ok, outcome?.ok ? "" : (outcome?.error || "Could not save your answer."));
+        } else {
+          ack(true);
+        }
         return;
       }
       case "decide": {
@@ -6351,10 +6360,16 @@ class SolderPanel {
     return chatList(this.allScopedChats());
   }
 
-  /** Status dot for a chat in the dropdown: working, waiting for approval, or finished/failed while away. @param {string} id */
+  /** Status dot for a chat in the dropdown: working, waiting for answer/approval, or finished/failed while away. @param {string} id */
   chatDot(id) {
     const run = this.runs.get(id);
-    if (run) return run.approvals.length > 0 ? "waiting" : "busy";
+    if (run) {
+      if (run.approvals.length > 0) {
+        return run.approvals.some((/** @type {any} */ a) => a.kind === asks.ASK_TOOL_NAME || a.name === asks.ASK_TOOL_NAME)
+          ? "waiting-ask" : "waiting";
+      }
+      return "busy";
+    }
     return this.unreadChats.get(id) || "";
   }
 
