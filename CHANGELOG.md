@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.2 (2026-12-31)
+
+- **Mapped drives and SMB shares.** File tools and commands now handle DFS and SMB reparse points inside mapped workspaces and normalize Windows paths such as `\Device\Mup\` and `\\?\Volume{...}\`. Solder can match open editors, undo edits and check permanent deletions when a share returns zero file IDs or Windows can only provide the original path. A change in a nonzero folder ID still blocks the operation. Solder also makes fewer network requests when checking unmodified tabs, walking workspace folders and locating the shell.
+- **Faster Brain saves and background review.** Saves, restores and maintenance reuse cached page heads and scan the latest revisions asynchronously, avoiding repeated reads of the full wiki. Outdated references to chat messages no longer stall the review queue. If a custom Brain folder disconnects, existing chats continue without Solder creating an empty replacement folder. Solder can also recover from more errors when publishing revisions on SMB shares.
+- **Editing and searching in Settings → Memory.** Unsaved Brain drafts survive **Embed now** and background maintenance updates, while **Cancel** discards unsaved edits and restores the saved page values. Choose **Restore this revision** on a historical or conflicting entry in **Timeline**, or press Enter in the search box to run a search. Memory now explains when to change **Read-Only** or **Connection** settings and clears stuck loading indicators.
+
 ## 0.13.1 (2026-12-31)
 
 - **Responsive Brain loading on network shares.** Choosing a shared folder under **Settings → Memory → Brain folder** no longer freezes VS Code while Solder reads page history. The Memory overview now scans once, reading only the latest revisions asynchronously with a limit on simultaneous reads. Solder keeps the head cache (`brain-cache.sqlite`) in your local VS Code profile.
