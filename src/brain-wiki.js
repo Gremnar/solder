@@ -2394,7 +2394,10 @@ class BrainWiki {
    */
   save(input) {
     return this._withWriteLock(() => {
-      const { managed, legacy } = this._scanAll();
+      const { managed, legacy, transientErrors } = this._scanAll();
+      if (transientErrors > 0) {
+        throw new Error("Brain folder could not be read completely. Retry shortly.");
+      }
       const actionOverride = input.action || "";
       if (actionOverride && actionOverride !== "Archived") {
         throw new Error(`Unsupported save action: ${actionOverride}`);
@@ -2623,7 +2626,10 @@ class BrainWiki {
   restore(id, revision, opts = {}) {
     return this._withWriteLock(() => {
       if (typeof id !== "string" || !ID_RE.test(id)) throw new Error("Revision not found.");
-      const { managed, legacy } = this._scanAll();
+      const { managed, legacy, transientErrors } = this._scanAll();
+      if (transientErrors > 0) {
+        throw new Error("Brain folder could not be read completely. Retry shortly.");
+      }
       const scan = managed.get(id);
       /** @type {Record<string, any> | null} */
       let original = null;

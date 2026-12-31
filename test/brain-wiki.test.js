@@ -519,14 +519,11 @@ test("Review P1/P2 hardening: EBUSY never cached or truncates index, headsForIds
   const afterRestart = await new BrainWiki(brainDir, { writable: false, localStorage: localDir }).pagesAsync({ allScopes: true });
   assert.equal(afterRestart.length, 2, "p1 remains visible after restart");
 
-  // Inject sync EBUSY during an unrelated save's incremental catalog update -> index.md must NOT drop p1!
+  // Inject sync EBUSY AFTER publishNew (during catalog update) on two consecutive saves -> both incremental and full rebuild preserve index.md & log.md!
   const beforeIndex = fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8");
   assert.ok(beforeIndex.includes("Alpha Page"));
-  let syncBusyActive = true;
+  let syncBusyActive = false;
   const wBusy = new BrainWiki(brainDir, { writable: true, localStorage: localDir });
-  // Clear in-memory cache entry so _scanHeads inside _updateCatalogs attempts to read p1File
-  wBusy._headCache.delete("wiki:" + p1.id);
-  wBusy._cacheLoaded = true;
   /** @type {any} */ (fs).readFileSync = function (p, ...rest) {
     if (syncBusyActive && path.resolve(String(p)) === path.resolve(p1File)) {
       const err = /** @type {any} */ (new Error("EBUSY sync mock"));
@@ -535,20 +532,53 @@ test("Review P1/P2 hardening: EBUSY never cached or truncates index, headsForIds
     }
     return origReadSync.call(fs, p, ...rest);
   };
-  const p3 = wBusy.save({ title: "Gamma Page", body: "Content CCC", scope: "global" });
+  const p3 = wBusy.save({
+    title: "Gamma Page",
+    body: "Content CCC",
+    scope: "global",
+    onAfterPublish: () => {
+      wBusy._headCache.delete("wiki:" + p1.id);
+      wBusy._cacheLoaded = true;
+      syncBusyActive = true;
+    },
+  });
+  syncBusyActive = false;
   assert.ok(p3.id);
   assert.ok(wBusy.catalogError, "catalogError recorded on first save under EBUSY");
   assert.ok(fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8").includes("Alpha Page"), "index.md was not truncated on 1st save");
 
-  // Second unrelated save while EBUSY is STILL active (now catalogError is already set -> enters full-rebuild _scanAll() path!)
+  // Second unrelated save while EBUSY triggers after publishNew (catalogError is already set -> enters full-rebuild _scanAll() path!)
   const beforeLog = fs.readFileSync(path.join(brainDir, "wiki", "log.md"), "utf8");
-  const p4 = wBusy.save({ title: "Delta Page", body: "Content DDD", scope: "global" });
+  const p4 = wBusy.save({
+    title: "Delta Page",
+    body: "Content DDD",
+    scope: "global",
+    onAfterPublish: () => { syncBusyActive = true; },
+  });
   syncBusyActive = false;
   fs.readFileSync = origReadSync;
   assert.ok(p4.id);
   assert.ok(wBusy.catalogError, "catalogError stays set on second save under ongoing EBUSY");
   assert.ok(fs.readFileSync(path.join(brainDir, "wiki", "index.md"), "utf8").includes("Alpha Page"), "index.md preserved across 2nd save under EBUSY");
   assert.equal(fs.readFileSync(path.join(brainDir, "wiki", "log.md"), "utf8"), beforeLog, "log.md preserved across 2nd save under EBUSY");
+
+  // One-shot readdirSync EIO on wiki/ during duplicate-title save must reject before publishNew, and subsequent healthy retry enforces title uniqueness normally.
+  const origReaddirSync = fs.readdirSync;
+  t.after(() => { fs.readdirSync = origReaddirSync; });
+  let wikiReaddirEioOnce = true;
+  /** @type {any} */ (fs).readdirSync = function (p, ...rest) {
+    if (wikiReaddirEioOnce && path.resolve(String(p)) === path.resolve(path.join(brainDir, "wiki"))) {
+      wikiReaddirEioOnce = false;
+      const err = /** @type {any} */ (new Error("EIO wiki readdir"));
+      err.code = "EIO";
+      throw err;
+    }
+    return origReaddirSync.call(fs, p, ...rest);
+  };
+  assert.throws(() => wBusy.save({ title: "Alpha Page", body: "Duplicate under EIO", scope: "global" }), /could not be read completely/i);
+  fs.readdirSync = origReaddirSync;
+  assert.throws(() => wBusy.save({ title: "Alpha Page", body: "Duplicate on healthy retry", scope: "global" }), /already exists/i);
+  assert.equal(wBusy.pages({ allScopes: true }).filter((p) => p.title === "Alpha Page").length, 1, "no duplicate global page created under wiki/ EIO");
 
   // Recover catalogs cleanly, then inject EIO on wikiDir lstatSync during incremental catalog update -> index.md must NOT be emptied!
   wBusy.rebuild();
