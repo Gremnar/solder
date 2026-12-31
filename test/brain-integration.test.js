@@ -1061,4 +1061,91 @@ test("0.13.2 B2/B3/QW1: IdleReview preloads async (0 sync wiki scans), offline c
   });
   await eng.ask(fReval.chat, "Tell me about UNIQUE_REVAL_TOKEN_42");
   assert.equal(revalCount, 1, "revalidateBrain runs once per attempt, not twice");
+
+  // 4. B2 (P2): 8 stale-anchor fifth-turn reviews are cleanly stopped on Start 1 so valid 9th runs on Start 2
+  const fStale = makeServiceFixture(t);
+  let staleDispatches = 0;
+  fStale.panel.replyFor = async () => {
+    staleDispatches++;
+    return {
+      content: JSON.stringify({ changes: [{ action: "save", title: "Valid Ninth Page", body: "Captured from 9th item.", scope: "chat" }] }),
+      calls: [],
+    };
+  };
+  const qStale = fStale.service.brain().queue;
+  for (let i = 1; i <= 8; i++) {
+    const staleChat = [{ role: "user", content: `Stale turn ${i}` }];
+    qStale.queueFifthTurn({ chatId: fStale.chat.id, completedUserTurns: i * 5, messages: staleChat });
+  }
+  fStale.chat.messages.push({ role: "user", content: "Valid anchored ninth turn." });
+  qStale.queueFifthTurn({ chatId: fStale.chat.id, completedUserTurns: 45, messages: fStale.chat.messages });
+  assert.equal(qStale.list({ status: "pending" }).length, 9);
+  const start1 = await fStale.service.startManualMaintenance();
+  assert.equal(start1.processed, 8);
+  assert.equal(staleDispatches, 0, "stale items never dispatch to model");
+  assert.equal(qStale.list({ status: "pending" }).length, 1, "all 8 stale items cleanly stopped leaving only 9th pending");
+  const start2 = await fStale.service.startManualMaintenance();
+  assert.equal(start2.committed, 1, "valid 9th item dispatches and commits on Start 2");
+  assert.equal(staleDispatches, 1);
+
+  // 5. B3 (P2): Warm Tool send after custom brainFolder disconnects (ENOENT or EIO) between turns succeeds on attempt 1
+  for (const mode of ["ENOENT", "EIO"]) {
+    const warmRoot = path.join(f.dir, `warm-offline-${mode}`);
+    fs.mkdirSync(warmRoot, { recursive: true });
+    const fWarm = makeServiceFixture(t, { brainFolder: warmRoot });
+    fWarm.service.brain().wiki.save({ title: "Warm Replay Page", body: "WARM_REPLAY_FACT_77 lives here.", scope: "global" });
+    const warmAdapter = fWarm.service.engineAdapter();
+    let warmReplies = 0;
+    const warmErrors = /** @type {string[]} */ ([]);
+    const warmEng = new Engine({
+      host: {
+        brain: warmAdapter,
+        systemPrompt: async () => "SYS",
+        needsApproval: () => null,
+        runTool: async () => ({ output: "", summary: "" }),
+        save: async () => {},
+      },
+      settings: () => fWarm.panel.settings(),
+      client: {
+        reply: async (/** @type {any} */ req) => {
+          req.beforeSend?.();
+          req.beforeAttempt?.();
+          warmReplies++;
+          return { content: `Reply ${warmReplies}`, calls: [], finishReason: "stop" };
+        },
+      },
+      onEvent: (e) => { if (e.type === "error") warmErrors.push(e.message); },
+    });
+    await warmEng.ask(fWarm.chat, "Tell me about WARM_REPLAY_FACT_77");
+    assert.equal(warmReplies, 1);
+    assert.equal(warmErrors.length, 0);
+
+    // Disconnect custom folder between turns
+    const origLstatAsync = fs.promises.lstat;
+    const origLstatSync = fs.lstatSync;
+    if (mode === "ENOENT") {
+      fs.rmSync(warmRoot, { recursive: true, force: true });
+    } else {
+      /** @type {any} */ (fs.promises).lstat = async function (p, ...rest) {
+        if (path.resolve(String(p)).toLowerCase().startsWith(path.resolve(warmRoot).toLowerCase())) {
+          throw Object.assign(new Error("EIO offline"), { code: "EIO" });
+        }
+        return origLstatAsync.call(fs.promises, p, ...rest);
+      };
+      /** @type {any} */ (fs).lstatSync = function (p, ...rest) {
+        if (path.resolve(String(p)).toLowerCase().startsWith(path.resolve(warmRoot).toLowerCase())) {
+          throw Object.assign(new Error("EIO offline"), { code: "EIO" });
+        }
+        return origLstatSync.call(fs, p, ...rest);
+      };
+    }
+    try {
+      await warmEng.ask(fWarm.chat, "Normal follow-up while Brain is offline");
+      assert.equal(warmReplies, 2, `${mode}: warm Tool send after disconnect succeeds on attempt 1`);
+      assert.deepEqual(warmErrors, [], `${mode}: no recalled-page-changed abort on ordinary send`);
+    } finally {
+      fs.promises.lstat = origLstatAsync;
+      fs.lstatSync = origLstatSync;
+    }
+  }
 });

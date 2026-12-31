@@ -594,6 +594,7 @@ class BrainService {
           if (signal?.aborted) throw err;
           this._turnRows.delete(chat.id);
           this._turnVersions.delete(chat.id);
+          this._freshTurn.add(chat.id);
           const msg = err instanceof Error ? err.message : String(err);
           this.panel.log?.write?.(`Brain recall skipped (storage unavailable): ${msg}`);
           this.flash("Brain offline");
@@ -645,11 +646,15 @@ class BrainService {
         const rows = this._turnRows.get(chat.id) || [];
         const versions = this._turnVersions.get(chat.id);
         const compaction = chat?.compaction?.through || 0;
-        // On a new user turn (even with 0 new hits), evict any externally edited/archived earlier replay groups
-        // BEFORE assembling the outbound request (0 FS calls when no earlier groups exist).
+        // On a new user turn (even with 0 new hits or offline storage), evict any externally edited/archived/unavailable
+        // earlier replay groups BEFORE assembling the outbound request (0 FS calls when no earlier groups exist).
         if (this._freshTurn.has(chat.id)) {
           this._freshTurn.delete(chat.id);
-          b.revalidateReplay(chat.id, ctx);
+          try {
+            b.revalidateReplay(chat.id, ctx);
+          } catch {
+            b.replay.clearChat(chat.id);
+          }
         }
         const res = b.replay.applyToolReplay(chat.id, cleanMessages, currentTurnIndex, rows, {
           accessKey: st.accessKey,
@@ -1072,6 +1077,16 @@ class BrainService {
     };
     const chatMessages = loadChatMessages();
     const isGlobalOrLint = item.scope === "global" || item.kind === "lint";
+    // Route already-ineligible (cross-project fresh_only or stale-anchor) reviews straight to stop() without SMB I/O or retry loops.
+    const initialAnchors = isGlobalOrLint ? [] : b.queue.anchorsOf(item.id);
+    if ((item.fresh_only && activeCtx.projectId !== String(item.project_id || ""))
+        || (initialAnchors.length && !verifyAnchors(initialAnchors, chatMessages))) {
+      const veto = b.queue.buildEvidence(item, { messages: chatMessages, activeProjectId: activeCtx.projectId, pages: [], targetPage: null });
+      if (!veto.eligible) {
+        if (!claimOwner || b.queue.hasActiveClaim(item.id, claimOwner)) b.queue.stop(item.id);
+        return { committed: false, reason: veto.vetoReason };
+      }
+    }
     /** @type {Record<string, any> | null | undefined} */
     let preloadedTarget;
     /** @type {Record<string, any>[] | undefined} */
@@ -1085,14 +1100,13 @@ class BrainService {
         preloadedPages = await b.wiki.pagesAsync({ chatId: item.chat_id, projectId: item.project_id });
       }
       assertActive();
-      assertAnchors();
       assertClaim();
     } catch (err) {
       b.queue.recordError(item.id, err instanceof Error ? err.message : String(err));
       return { committed: false, reason: err instanceof Error ? err.message : String(err) };
     }
     const built = b.queue.buildEvidence(item, {
-      messages: chatMessages,
+      messages: loadChatMessages(),
       activeProjectId: activeCtx.projectId,
       ...(isGlobalOrLint ? { targetPage: preloadedTarget } : { pages: preloadedPages }),
     });

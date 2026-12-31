@@ -852,6 +852,21 @@ test("0.13.2 B1/B3/QW4: save/restore skip unrelated histories & duplicate catalo
   fs.lstatSync = origLstatSync;
   await assert.rejects(() => offlineWiki.pagesAsync({ allScopes: true }), /unavailable.*ENOENT/i);
 
+  // B3 (P1): Disconnected custom root on save/archive/restore throws BEFORE creating wiki/ or pruning brain-cache.sqlite
+  const renamedDir = brainDir + "-disconnected";
+  fs.renameSync(brainDir, renamedDir);
+  try {
+    const disconnWriter = new BrainWiki(brainDir, { writable: true, localStorage: localDir, requireExistingRoot: true });
+    assert.throws(() => disconnWriter.save({ id: target1.id, expected: target1.revision, title: target1.title, body: "offline edit" }), /unavailable.*ENOENT/i);
+    assert.throws(() => disconnWriter.save({ title: "Brand New Offline", body: "must not recreate", scope: "global" }), /unavailable.*ENOENT/i);
+    assert.throws(() => disconnWriter.archive(target1.id, target1.revision), /unavailable.*ENOENT/i);
+    assert.throws(() => disconnWriter.restore(target1.id, target1.revision), /unavailable.*ENOENT/i);
+    assert.equal(fs.existsSync(brainDir), false, "save/archive/restore must NEVER create replacement root/wiki on disconnected custom folder");
+    assert.equal(countCacheRows(), beforeRows, "save/archive/restore on disconnected custom folder must NEVER prune brain-cache.sqlite");
+  } finally {
+    fs.renameSync(renamedDir, brainDir);
+  }
+
   // QW4: publishNew falls back on UNKNOWN (Windows SMB libuv error) while keeping EEXIST strictly fatal
   const origLink = fs.linkSync;
   t.after(() => { fs.linkSync = origLink; });

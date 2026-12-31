@@ -1656,4 +1656,25 @@ test("Brain inline editor survives Settings redraw and failed background overvie
   msgHandler({ data: { type: "brainUI", action: "rebuildCatalogs", ok: true, notice: "Rebuilt Brain index.md and log.md." } });
   assert.match(d.getElementById("memory-page").innerHTML, /Rebuilt Brain index\.md and log\.md\./, "replaces busy status with reply notice");
   assert.doesNotMatch(d.getElementById("memory-page").innerHTML, /data-brain="rebuildCatalogs"[^>]*disabled/, "re-enables button after reply");
+
+  // 9. 0.13.2 QW3 (P1): Clicking Embed now while typing an unsaved New draft preserves title & body across busy & completion redraws
+  const subPagesBtn = { dataset: { brain: "subtab", val: "pages" }, closest: (/** @type {string} */ s) => s === "[data-brain]" ? subPagesBtn : null };
+  for (const fn of trClicks) fn({ target: subPagesBtn });
+  const embHdr = { mode: "ready", label: "On", pendingCount: 0, context: "C:\\emb-brain|c5|", revision: 6 };
+  msgHandler({ data: baseState({ brain: embHdr, settings: memSettings({ automaticMemory: "on", brainEmbed: "on", endpoint: "https://example.invalid/v1", brainFolder: "C:\\emb-brain" }) }) });
+  msgHandler({ data: { type: "brainUI", action: "overview", ok: true, enabled: true, consented: true, hasEndpoint: true, origin: "https://example.invalid", readOnly: false, folder: "C:\\emb-brain", isDefaultFolder: false, hasProject: false, pages: [], pendingCount: 0, legacy: { show: false } } });
+  for (const fn of trClicks) fn({ target: newBtn });
+  d.getElementById("brain-ed-title").value = "Draft Kept During Embed";
+  d.getElementById("brain-ed-body").value = "Body Kept During Embed";
+  const embedBtn = { dataset: { brain: "embedNow" }, closest: (/** @type {string} */ s) => s === "[data-brain]" ? embedBtn : null };
+  for (const fn of trClicks) fn({ target: embedBtn });
+  const duringEmbedHtml = d.getElementById("memory-page").innerHTML;
+  assert.match(duringEmbedHtml, /Embedding…/, "shows Embedding… busy status");
+  assert.match(duringEmbedHtml, /Draft Kept During Embed/, "typed title preserved on busy redraw");
+  assert.match(duringEmbedHtml, /Body Kept During Embed/, "typed body preserved on busy redraw");
+  msgHandler({ data: { type: "brainUI", action: "embedNow", ok: true, notice: "Embedded 2 new section(s)." } });
+  const afterEmbedHtml = d.getElementById("memory-page").innerHTML;
+  assert.match(afterEmbedHtml, /Embedded 2 new section\(s\)\./, "completion notice rendered");
+  assert.match(afterEmbedHtml, /Draft Kept During Embed/, "typed title preserved on completion redraw");
+  assert.match(afterEmbedHtml, /Body Kept During Embed/, "typed body preserved on completion redraw");
 });

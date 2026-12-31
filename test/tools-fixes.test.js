@@ -2907,41 +2907,84 @@ test("0.13.2 B4/B5/B6/QW2/QW4: SMB sameEditorPath, collisionStamp, sameBound, re
   assert.equal(scopedMapped.location.current(), false, "sameBound still detects real remap to another UNC share");
   t.mock.restoreAll();
 
-  // 4. B5: redirected() allows same-share mapped <-> UNC transient flip when plainAnchor matches
-  const sameShareChange = {
-    path: sample,
-    targets: ["\\\\srv\\shareA\\sub\\Script.ps1"],
-    plainAnchor: null,
-  };
-  // Use a real local folder backed as a synthetic mapped drive with plainAnchor
+  // 3b. B5 (P2): forChat() sameBound also tolerates changing nonzero IDs when native resolution returns \Device\Mup\ or EINVAL
+  for (const mode of ["mup", "einval"]) {
+    t.mock.restoreAll();
+    let tick = 500n;
+    let isDirFlag = true;
+    t.mock.method(fs, "statSync", (/** @type {any} */ p, /** @type {any} */ opts) => {
+      if (path.resolve(String(p)).toLowerCase() === mappedRoot.toLowerCase()) {
+        tick += 1n;
+        return /** @type {any} */ ({ isDirectory: () => isDirFlag, dev: 9n, ino: tick, birthtimeNs: tick * 1000n });
+      }
+      return origStat(p, opts);
+    });
+    t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+      if (path.resolve(String(p)).toLowerCase() === mappedRoot.toLowerCase()) {
+        if (mode === "mup") return "\\Device\\Mup\\srv\\shareA\\MappedRoot";
+        throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+      }
+      return origRealNative(p);
+    });
+    const scopedFallback = mappedTools.forChat({});
+    assert.equal(scopedFallback.location.current(), true, `${mode}: sameBound tolerates changing nonzero IDs under lexical fallback`);
+    isDirFlag = false;
+    assert.equal(scopedFallback.location.current(), false, `${mode}: sameBound still rejects non-directory`);
+  }
+  t.mock.restoreAll();
+
+  // 4. B5: redirected() allows same-share mapped <-> UNC transient flip (stable, ino === 0n, and fluctuating nonzero ino under EINVAL)
   const { SolderPanel } = require("../src/panel.js");
   const { PathLock } = require("../src/runs.js");
   const api = vscodeStub.workspace, origConfig = api.getConfiguration;
   api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
   try {
-    let flipToLexical = false;
-    t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
-      if (path.resolve(String(p)).toLowerCase().startsWith(top.toLowerCase())) {
-        if (flipToLexical) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
-        return "\\\\srv\\shareA\\work" + path.resolve(String(p)).slice(top.length);
+    for (const idMode of ["stable", "zeroIno", "fluctuatingIno"]) {
+      t.mock.restoreAll();
+      let flipToLexical = false;
+      let dirTick = 1000n;
+      const patchStat = (/** @type {any} */ origFn) => (/** @type {any} */ p, /** @type {any} */ opts) => {
+        const st = origFn(p, opts);
+        if (st && typeof st.ino === "bigint" && st.isDirectory() && path.resolve(String(p)).toLowerCase().startsWith(top.toLowerCase())) {
+          if (idMode === "zeroIno") { st.ino = 0n; st.birthtimeNs += BigInt(Number(++dirTick) * 1000); }
+          else if (idMode === "fluctuatingIno") { st.ino = ++dirTick; st.birthtimeNs += BigInt(Number(dirTick) * 1000); }
+        }
+        return st;
+      };
+      if (idMode !== "stable") {
+        t.mock.method(fs, "statSync", patchStat(origStat));
+        t.mock.method(fs, "lstatSync", patchStat(origLstat));
       }
-      return origRealNative(p);
-    });
-    const hostTools = tools.forChat({});
-    hostTools.problemsAfter = async () => ({ text: "", summary: "" });
-    openDoc(sample, "Write-Output 22\r\n");
-    const host = Object.assign(Object.create(SolderPanel.prototype), {
-      tools: hostTools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
-    }).host();
-    const res = await host.runTool("edit_file", { path: sample, old_text: "22", new_text: "33" }, { chat, reason: null });
-    assert.ok(!res.failed && res.change, res.output);
-    assert.ok(res.change.plainAnchor, "mapped-drive UNC edit records plainAnchor for transient flip safety");
-    flipToLexical = true;
-    assert.equal(hostTools.redirected(res.change), false, "redirected() allows transient UNC -> lexical flip on the same folder");
+      t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+        if (path.resolve(String(p)).toLowerCase().startsWith(top.toLowerCase())) {
+          if (flipToLexical) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+          return "\\\\srv\\shareA\\work" + path.resolve(String(p)).slice(top.length);
+        }
+        return origRealNative(p);
+      });
+      const beforeText = `Write-Output '${idMode}-before'\r\n`;
+      const afterText = `Write-Output '${idMode}-after'\r\n`;
+      fs.writeFileSync(sample, beforeText);
+      vscodeStub.workspace.textDocuments.length = 0;
+      const hostTools = tools.forChat({});
+      hostTools.problemsAfter = async () => ({ text: "", summary: "" });
+      openDoc(sample, beforeText);
+      const host = Object.assign(Object.create(SolderPanel.prototype), {
+        tools: hostTools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+      }).host();
+      const res = await host.runTool("edit_file", { path: sample, old_text: `${idMode}-before`, new_text: `${idMode}-after` }, { chat, reason: null });
+      assert.ok(!res.failed && res.change, `${idMode}: ${res.output}`);
+      assert.ok(res.change.plainAnchor, `${idMode}: mapped-drive UNC edit records plainAnchor`);
+      flipToLexical = true;
+      assert.equal(hostTools.redirected(res.change), false, `${idMode}: redirected() allows transient UNC -> EINVAL flip on unchanged target`);
+      vscodeStub.workspace.textDocuments.length = 0;
+      await hostTools.undo(res.change);
+      assert.equal(fs.readFileSync(sample, "utf8"), beforeText, `${idMode}: Undo restores content under UNC -> EINVAL flip`);
+    }
+    fs.writeFileSync(sample, "Write-Output 33\r\n");
   } finally {
     api.getConfiguration = origConfig;
     t.mock.restoreAll();
-    void sameShareChange;
   }
 
   // 5. B6: normalizeRealPath strips \\?\UNC\ and \\?\X:\ and falls back cleanly on \Device\Mup\ and \\?\Volume{...}\
@@ -2991,6 +3034,33 @@ test("0.13.2 B4/B5/B6/QW2/QW4: SMB sameEditorPath, collisionStamp, sameBound, re
   });
   const matched = tools.editors(sample);
   assert.equal(matched.length, 1, "matches target open editor with lowercase drive letter");
-  assert.equal(editorRealPaths.length, 0, "0 realpathSync.native calls across 10 unrelated open tabs");
+  assert.equal(editorRealPaths.length, 0, "0 realpathSync.native calls across 10 unrelated clean open tabs");
+
+  // 7b. QW2 (P2): Differently named DIRTY file alias is caught by dirty() and edit_file without scanning clean tabs
+  const actual = path.join(top, "actual.txt");
+  const alias = path.join(top, "alias-name.txt");
+  fs.writeFileSync(actual, "original disk\r\n");
+  const dirtyAliasDoc = openDoc(alias, "unsaved dirty alias\r\n");
+  dirtyAliasDoc.isDirty = true;
+  editorRealPaths.length = 0;
   t.mock.restoreAll();
+  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
+    editorRealPaths.push(String(p));
+    if (path.resolve(String(p)).toLowerCase() === alias.toLowerCase()) return origRealNative(actual);
+    return origRealNative(p);
+  });
+  assert.equal(tools.dirty(actual), true, "dirty() catches differently named dirty alias pointing to actual.txt");
+  assert.equal(editorRealPaths.some((p) => p.includes("unrelated-")), false, "clean unrelated tabs still incur 0 realpathSync.native calls");
+  api.getConfiguration = () => ({ get: (/** @type {string} */ k, /** @type {any} */ f) => k === "readOnly" ? false : f });
+  try {
+    const aliasHost = Object.assign(Object.create(SolderPanel.prototype), {
+      tools, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false },
+    }).host();
+    const editRes = await aliasHost.runTool("edit_file", { path: actual, old_text: "original", new_text: "clobbered" }, { chat, reason: null });
+    assert.equal(editRes.failed, true, "edit_file refuses when differently named dirty alias is open");
+    assert.equal(fs.readFileSync(actual, "utf8"), "original disk\r\n", "disk stays intact when dirty alias blocks edit_file");
+  } finally {
+    api.getConfiguration = origConfig;
+    t.mock.restoreAll();
+  }
 });

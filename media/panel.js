@@ -884,6 +884,7 @@
     }
     if (["queueChat", "startMaintenance", "rebuildCatalogs", "embedNow", "importLegacyPersonal"].includes(act)) {
       if (brainBusyAction === act) return;
+      captureBrainDraft();
       brainBusyAction = act;
       brainNotice = BRAIN_BUSY[act] || "";
       brainNoticeKind = "";
@@ -892,6 +893,7 @@
       return;
     }
     if (["consent", "exportLegacy", "dismissLegacy"].includes(act)) {
+      captureBrainDraft();
       postBrainUI(act);
     }
   });
@@ -992,7 +994,10 @@
       postBrainUI("maintenance");
       postBrainUI("overview", { scope: brainScope, query: brainQuery });
     } else if (msg.action === "consent" || msg.action === "importLegacyPersonal" || msg.action === "dismissLegacy") {
+      captureBrainDraft();
       postBrainUI("overview", { scope: brainScope, query: brainQuery });
+    } else if (brainEditing) {
+      captureBrainDraft();
     }
     drawBrainUI();
   }

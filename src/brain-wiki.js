@@ -776,9 +776,25 @@ class BrainWiki {
     }
   }
 
+  /** When `requireExistingRoot` is set (configured custom `brainFolder`), verify `this.root` exists
+   * as a directory BEFORE creating `wiki/`, acquiring the write lock, or pruning `brain-cache.sqlite`. */
+  _assertExistingRoot() {
+    if (!this.requireExistingRoot) return;
+    let st;
+    try {
+      st = fs.lstatSync(this.root);
+    } catch (err) {
+      throw unavailableStorageError(this.root, err);
+    }
+    if (!st.isDirectory() && !st.isSymbolicLink()) {
+      throw unavailableStorageError(this.root, { code: "ENOTDIR" });
+    }
+  }
+
   /** Ensure README.md exists only if absent (never clobbers user edits or aboutme*.md). */
   setUp() {
     if (!this.writable) throw new Error("Brain is read-only.");
+    this._assertExistingRoot();
     fs.mkdirSync(this.root, { recursive: true });
     const readme = path.join(this.root, "README.md");
     if (!lstatOrNull(readme)) {
@@ -947,6 +963,11 @@ class BrainWiki {
   /** Async strictly read-only check for Alloy wiki management (NEVER writes `.alloy-wiki` on read paths).
    * @param {boolean} [create] @returns {Promise<string | null>} */
   async _managedAsync(create = false) {
+    if (create && this.requireExistingRoot) {
+      const rootStat = await lstatAsyncOrMissing(this.root);
+      if (!rootStat) throw unavailableStorageError(this.root, { code: "ENOENT" });
+      if (!rootStat.isDirectory() && !rootStat.isSymbolicLink()) throw unavailableStorageError(this.root, { code: "ENOTDIR" });
+    }
     const { marker, evidence, occupied, foreign } = await this._inspectWikiDirAsync();
     if (marker) return this.markerPath;
     if (create && !this.writable) throw new Error("Brain is read-only.");
@@ -975,6 +996,7 @@ class BrainWiki {
    * @returns {string | null}
    */
   _managed(create = false) {
+    if (create) this._assertExistingRoot();
     if (isRegularFile(this.markerPath)) return this.markerPath;
     if (create && !this.writable) throw new Error("Brain is read-only.");
     if (!create && !isRegularDir(this.wikiDir)) return null;
@@ -1008,6 +1030,7 @@ class BrainWiki {
   _withWriteLock(fn, opts = {}) {
     if (!this.writable) throw new Error("Brain is read-only.");
     if (opts.signal?.aborted) throw new BrainCancelledError();
+    this._assertExistingRoot();
     if (this._lockDepth > 0) {
       this._lockDepth++;
       try { return fn(); } finally { this._lockDepth--; }
