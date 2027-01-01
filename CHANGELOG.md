@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.3 (2027-01-01)
+
+- **Clarifying questions during a turn (`ask_user`).** In native Tool chats, including Read-Only, `/plan` and `/review`, Solder can pause to ask one to five focused questions. Cards appear one at a time above the composer. Choose one or more options as the question allows, or type a text-only answer. You can always add a custom note. A **Recommended** badge never selects an option for you.
+- **Saving answers and resuming work.** Solder holds back other tools in the same reply until you answer. It saves each answer to disk as you go, keeps it through compaction and chat switches, and shows the questions and answers in a collapsed section of the transcript. **Skip** moves on without granting consent and suppresses identical questions for the rest of the turn, even after **Resume**. **Stop** clears the card immediately and keeps earlier answers.
+
 ## 0.13.2 (2026-12-31)
 
 - **Mapped drives and SMB shares.** File tools and commands now handle DFS and SMB reparse points inside mapped workspaces and normalize Windows paths such as `\Device\Mup\` and `\\?\Volume{...}\`. Solder can match open editors, undo edits and check permanent deletions when a share returns zero file IDs or Windows can only provide the original path. A change in a nonzero folder ID still blocks the operation. Solder also makes fewer network requests when checking unmodified tabs, walking workspace folders and locating the shell.
