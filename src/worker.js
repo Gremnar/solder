@@ -28,11 +28,12 @@ function aroundMatch(line, pattern) {
 
 /**
  * Pure regex/substring search task (runs inside worker thread or fallback).
+ * Uses bounded-concurrency async file reads so high-latency shares overlap RTT instead of stalling serially.
  * @param {{pattern: string, flags: string, items: {shown: string, file?: string, text?: string}[],
  *          one: boolean, countOnly: boolean, maxPerFile: number, maxLines: number, maxFound: number,
  *          maxFileBytes: number, deadlineMs: number}} p
  */
-function runRegexSearch(p) {
+async function runRegexSearch(p) {
   let re;
   try {
     re = new RegExp(p.pattern, p.flags);
@@ -52,45 +53,55 @@ function runRegexSearch(p) {
   const busyFiles = [];
   let timedOut = false;
 
-  for (const item of p.items) {
+  const CONCURRENCY = 8;
+  /** @param {{shown: string, file?: string, text?: string}} item */
+  const loadText = async (item) => {
+    if (typeof item.text === "string") return item.text;
+    if (!item.file || Date.now() > deadline) return null;
+    try {
+      const st = await fs.promises.stat(item.file);
+      if (st.size > p.maxFileBytes) return null;
+      const text = p.one ? decode(await fs.promises.readFile(item.file)) : await fs.promises.readFile(item.file, "utf8");
+      if (text === null || text.includes("\u0000")) return null;
+      return text;
+    } catch { return null; }
+  };
+
+  for (let start = 0; start < p.items.length; start += CONCURRENCY) {
     if (Date.now() > deadline) { timedOut = true; break; }
-    /** @type {string | null} */
-    let text = null;
-    if (typeof item.text === "string") {
-      text = item.text;
-    } else if (item.file) {
-      try {
-        if (fs.statSync(item.file).size > p.maxFileBytes) continue;
-        text = p.one ? decode(fs.readFileSync(item.file)) : fs.readFileSync(item.file, "utf8");
-      } catch { continue; }
-      if (text === null || text.includes("\u0000")) continue;
-    } else {
-      continue;
-    }
-    const all = text.split(/\r\n|\r|\n/);
-    if (p.countOnly) {
-      let matching = 0;
+    const batch = p.items.slice(start, start + CONCURRENCY);
+    const texts = await Promise.all(batch.map(loadText));
+    for (let b = 0; b < batch.length; b++) {
+      if (Date.now() > deadline) { timedOut = true; break; }
+      const item = batch[b];
+      const text = texts[b];
+      if (text === null) continue;
+      const all = text.split(/\r\n|\r|\n/);
+      if (p.countOnly) {
+        let matching = 0;
+        for (let i = 0; i < all.length; i++) {
+          if ((i & 255) === 0 && Date.now() > deadline) { timedOut = true; break; }
+          if (re.test(all[i])) matching++;
+        }
+        if (matching) lines.push(`${item.shown}:${matching}`);
+        if (timedOut || lines.length > p.maxFound) break;
+        continue;
+      }
+      let inFile = 0;
       for (let i = 0; i < all.length; i++) {
         if ((i & 255) === 0 && Date.now() > deadline) { timedOut = true; break; }
-        if (re.test(all[i])) matching++;
+        if (!re.test(all[i])) continue;
+        inFile++;
+        if (!p.one && inFile > p.maxPerFile) { busyFiles.push(item.shown); break; }
+        if (lines.length <= p.maxLines) {
+          lines.push(`${item.shown}:${i + 1}:${all[i].length > 300 ? aroundMatch(all[i], re) : all[i]}`);
+        } else {
+          break;
+        }
       }
-      if (matching) lines.push(`${item.shown}:${matching}`);
-      if (timedOut || lines.length > p.maxFound) break;
-      continue;
+      if (timedOut || lines.length > p.maxLines) break;
     }
-    let inFile = 0;
-    for (let i = 0; i < all.length; i++) {
-      if ((i & 255) === 0 && Date.now() > deadline) { timedOut = true; break; }
-      if (!re.test(all[i])) continue;
-      inFile++;
-      if (!p.one && inFile > p.maxPerFile) { busyFiles.push(item.shown); break; }
-      if (lines.length <= p.maxLines) {
-        lines.push(`${item.shown}:${i + 1}:${all[i].length > 300 ? aroundMatch(all[i], re) : all[i]}`);
-      } else {
-        break;
-      }
-    }
-    if (timedOut || lines.length > p.maxLines) break;
+    if (timedOut || (p.countOnly ? lines.length > p.maxFound : lines.length > p.maxLines)) break;
   }
   return { badRegex: false, lines, busyFiles, timedOut };
 }

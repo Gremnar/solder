@@ -150,6 +150,7 @@
       const steers = Array.isArray(message.steers) ? message.steers : [];
       if (steers.length > pending.baseSteerCount || !message.busy
         || (!pendingDrafts.has(chatId) && (steers.includes(pending.text) || (pending.baseItemsKey && message.chat.itemsKey && message.chat.itemsKey !== pending.baseItemsKey)))) {
+        if (pending.text) bornInTranscript.set("q:" + pending.text, -Infinity);
         pendingSends.delete(chatId);
       }
       return;
@@ -161,6 +162,7 @@
     const committedUser = (!!lastUserKey && lastUserKey !== pending.baseLastUserKey)
       || (items.length > pending.baseItemCount && items.slice(pending.baseItemCount).some((/** @type {any} */ i) => i.kind === "user"));
     if (committedUser || (!message.busy && !pendingDrafts.has(chatId)) || message.setup || message.settings || message.projects) {
+      if (committedUser && lastUserKey) bornInTranscript.set("i:" + lastUserKey, -Infinity);
       pendingSends.delete(chatId);
     }
   }
@@ -398,12 +400,16 @@
     const els = /** @type {NodeListOf<HTMLElement>} */ (root.querySelectorAll("[data-enter]"));
     let fresh = 0;
     for (const el of els) if (!born.has(String(el.dataset.enter)) && String(el.dataset.enter).startsWith("i:")) fresh++;
-    if (fresh > 4) quiet = true; // a whole chat changed at once (a summary shifted it): no parade
+    const bulkItems = quiet || fresh > 4; // a whole chat changed at once (chat switch or compaction): no row parade
     const present = new Set();
     for (const el of els) {
       const key = String(el.dataset.enter);
       present.add(key);
-      if (!born.has(key)) born.set(key, quiet && !key.startsWith("w:") ? -Infinity : now);
+      // Never let fresh > 4 suppress d: checkmark pop/draw transitions during an active turn.
+      const suppress = key.startsWith("w:") ? false
+        : key.startsWith("d:") ? quiet
+        : bulkItems;
+      if (!born.has(key)) born.set(key, suppress ? -Infinity : now);
       const age = now - Number(born.get(key));
       if (age < ENTER_MS) {
         el.classList.add("enter");
@@ -2027,7 +2033,7 @@
     endSteps();
     if (pending && !pending.queued) {
       const pClock = formatClock(Date.now() - pending.startedAt);
-      parts.push(`<div class="user sending" data-pending-send="${escape(pending.id)}">${escape(pending.text)}<div class="sending-note"><span class="spinner" aria-hidden="true"></span><span>Sending…</span><span class="clock">${pClock}</span></div></div>`);
+      parts.push(`<div class="user sending" data-pending-send="${escape(pending.id)}" data-enter="i:pending:${escape(pending.id)}">${escape(pending.text)}<div class="sending-note"><span class="spinner" aria-hidden="true"></span><span>Sending…</span><span class="clock">${pClock}</span></div></div>`);
     }
     if (busy) {
       const stepRunning = win.slice.some((/** @type {any} */ i) => i.kind === "step" && i.running);
@@ -2054,7 +2060,7 @@
         `<button data-unsteer="${index}" title="Take it back (into the box)" aria-label="Take it back">✕</button></div></div>`);
     }
     if (pending && pending.queued) {
-      parts.push(`<div class="user queued sending" data-pending-send="${escape(pending.id)}">${escape(pending.text)}<div class="queued-note"><span class="spinner" aria-hidden="true"></span><span>Sending…</span></div></div>`);
+      parts.push(`<div class="user queued sending" data-pending-send="${escape(pending.id)}" data-enter="q:pending:${escape(pending.id)}">${escape(pending.text)}<div class="queued-note"><span class="spinner" aria-hidden="true"></span><span>Sending…</span></div></div>`);
     }
     const atBottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 40;
     if (quiet) { transcript.innerHTML = ""; shownParts = []; }
@@ -2195,7 +2201,7 @@
       `<button class="fold-head" data-turn="${escape(item.id)}" aria-expanded="${open}" title="${escape(facts.join(" · "))}">${ICONS.more}<span>${label}</span></button>` +
       (item.reviewAll ? `<button class="fold-undo" data-review-task="${item.reviewAll.at}" title="See everything this turn changed: one diff a file, from before the turn to now">${ICONS.review}Review${item.changes > 1 ? " all" : ""}</button>` : "") +
       (item.undoAll ? `<button class="fold-undo" data-undo-task="${item.undoAll.at}" title="Put back every file this turn changed">${ICONS.undo}Undo all ${item.undoAll.count}</button>` : "") +
-      `</div>${open ? `<div class="fold-body">${inner}</div>` : ""}</div>`;
+      `</div>${open ? `<div class="fold-wrap" data-enter="f:${escape(item.id)}"><div class="fold-body">${inner}</div></div>` : ""}</div>`;
   }
 
   /** An edit's old and new text as lines taken out (−) and put in (+), escaped. @param {string} removed @param {string} added */
@@ -2222,6 +2228,73 @@
 
   /** @type {string[]} what each of the transcript's top-level elements was drawn from */
   let shownParts = [];
+  /** Source HTML signature per mounted `.step` element so keyed patching ignores `.enter`/`--age` and live elapsed text. @type {WeakMap<Element, string>} */
+  const stepSigCache = new WeakMap();
+
+  /** Normalize a `.step` element's raw HTML by stripping live `.time[data-since]` text so running timers don't trigger DOM replacement. @param {string} html */
+  function stepSig(html) {
+    return html.replace(/(<span class="time" data-since="[^"]*"(?: data-zero="1")?>)[^<]*(<\/span>)/g, "$1$2");
+  }
+
+  /** Seed `stepSigCache` for freshly mounted `.steps` containers so the very next tick preserves running spinners. @param {Element} root */
+  function seedStepSigs(root) {
+    if (typeof root.querySelectorAll !== "function") return;
+    for (const el of root.querySelectorAll(".steps > .step[data-step-id]")) {
+      if (typeof el.outerHTML === "string") stepSigCache.set(el, stepSig(el.outerHTML));
+    }
+  }
+
+  /**
+   * Keyed per-step DOM patch inside an existing `<div class="steps">` container.
+   * Reuses unchanged `.step` nodes by `data-step-id` in place (updating live elapsed text without rebuilding DOM)
+   * so running sibling spinners never snap back to `0deg` when another step starts or finishes.
+   * @param {Element} existing @param {Element} fresh
+   */
+  function patchSteps(existing, fresh) {
+    /** @type {Map<string, Element>} */
+    const byId = new Map();
+    for (const child of [...existing.children]) {
+      const id = /** @type {HTMLElement} */ (child).dataset?.stepId;
+      if (id) byId.set(id, child);
+    }
+    const desired = [...fresh.children];
+    /** @type {Set<Element>} */
+    const kept = new Set();
+    let cursor = existing.firstElementChild;
+    for (const nextNode of desired) {
+      const id = /** @type {HTMLElement} */ (nextNode).dataset?.stepId;
+      const nextHtml = typeof nextNode.outerHTML === "string" ? nextNode.outerHTML : "";
+      const nextSig = stepSig(nextHtml);
+      const prev = id ? byId.get(id) : undefined;
+      if (prev && stepSigCache.get(prev) === nextSig) {
+        kept.add(prev);
+        // Update live elapsed clock text in place without replacing the node or resetting its spinner.
+        const nextTime = typeof nextNode.querySelector === "function" ? nextNode.querySelector(".time[data-since]") : null;
+        if (nextTime && typeof prev.querySelector === "function") {
+          const prevTime = prev.querySelector(".time[data-since]");
+          if (prevTime && prevTime.textContent !== nextTime.textContent) prevTime.textContent = nextTime.textContent;
+        }
+        if (prev === cursor) {
+          cursor = cursor.nextElementSibling;
+        } else {
+          existing.insertBefore(prev, cursor);
+        }
+      } else {
+        stepSigCache.set(nextNode, nextSig);
+        kept.add(nextNode);
+        if (prev && prev === cursor) {
+          cursor = cursor.nextElementSibling;
+          existing.replaceChild(nextNode, prev);
+        } else {
+          existing.insertBefore(nextNode, cursor);
+          if (prev) prev.remove();
+        }
+      }
+    }
+    for (const child of [...existing.children]) {
+      if (!kept.has(child)) child.remove();
+    }
+  }
 
   /**
    * Bring the transcript up to `parts` (one HTML string per top-level element), replacing only the elements whose
@@ -2230,7 +2303,12 @@
    */
   function patch(container, parts) {
     const nodes = container.children;
-    if (nodes.length !== shownParts.length) { container.innerHTML = parts.join(""); shownParts = parts.slice(); return true; }
+    if (nodes.length !== shownParts.length) {
+      container.innerHTML = parts.join("");
+      seedStepSigs(container);
+      shownParts = parts.slice();
+      return true;
+    }
     let changed = false;
     // Preserve existing DOM nodes (and scroll anchors / text selection) when the window shifts forward or prepends earlier items.
     if (typeof container.insertBefore === "function" && parts.length > 1 && shownParts.length > 1) {
@@ -2251,7 +2329,10 @@
             const holder = document.createElement("template");
             holder.innerHTML = parts[newBase + k];
             const fresh = holder.content.firstElementChild;
-            if (fresh) container.insertBefore(fresh, ref);
+            if (fresh) {
+              seedStepSigs(fresh);
+              container.insertBefore(fresh, ref);
+            }
           }
           shownParts.splice(oldBase, 0, ...parts.slice(newBase, newBase + add));
           changed = true;
@@ -2265,8 +2346,17 @@
       holder.innerHTML = parts[index];
       const fresh = holder.content.firstElementChild;
       if (!fresh) continue;
-      if (nodes[index]) container.replaceChild(fresh, nodes[index]);
-      else container.appendChild(fresh);
+      const existing = nodes[index];
+      if (existing && existing.classList?.contains?.("steps") && fresh.classList?.contains?.("steps")
+          && typeof existing.insertBefore === "function" && typeof existing.replaceChild === "function") {
+        patchSteps(existing, fresh);
+      } else if (existing) {
+        seedStepSigs(fresh);
+        container.replaceChild(fresh, existing);
+      } else {
+        seedStepSigs(fresh);
+        container.appendChild(fresh);
+      }
     }
     while (container.children.length > parts.length) { changed = true; /** @type {Element} */ (container.lastElementChild).remove(); }
     shownParts = parts.slice();
@@ -2307,7 +2397,7 @@
     const hasOut = !!(item.hasOutput || item.output);
     const outText = item.output ?? stepOutputs.get(item.id);
     const shown = open.has(item.id) && hasOut;
-    const body = shown ? `<pre class="out${outText === undefined ? " loading" : ""}" data-enter="o:${escape(item.id)}"><code>${outText === undefined ? "Loading…" : escape(outText)}</code></pre>` : "";
+    const body = shown ? `<div class="out-wrap" data-enter="o:${escape(item.id)}"><pre class="out${outText === undefined ? " loading" : ""}"><code>${outText === undefined ? "Loading…" : escape(outText)}</code></pre></div>` : "";
     const steered = item.steer ? `<div class="steered" data-enter="t:${escape(item.id)}"><span class="who">You, with this step</span>${escape(item.steer)}</div>` : "";
     if (item.name === "run") {
       const outcome = item.pending ? "" : (item.runOutcome || (item.failed ? "failed" : "ok"));
@@ -2338,11 +2428,11 @@
       const inner = `<span class="mark">${mark}</span><span class="sr-only">${escape(statusText)}: </span>` +
         `<span class="step-body"><span class="label" title="${escape(tip)}">${escape(primary)}</span>${meta}</span>${hasOut ? ICONS.more : ""}`;
       const toggle = hasOut ? `<button class="step-toggle" data-step="${escape(item.id)}" aria-expanded="${shown}">${inner}</button>` : `<span class="step-toggle">${inner}</span>`;
-      return `<div class="step ${cls} run-step${item.undone ? " undone" : ""}${shown ? " open" : ""}" data-run-state="${escape(stateAttr)}" data-enter="i:${escape(item.id)}"><div class="step-head"${settled}>` +
+      return `<div class="step ${cls} run-step${item.undone ? " undone" : ""}${shown ? " open" : ""}" data-step-id="${escape(item.id)}" data-run-state="${escape(stateAttr)}" data-enter="i:${escape(item.id)}"><div class="step-head"${settled}>` +
         `${toggle}</div>${body}${steered}</div>`;
     }
     const failed = isRealStepFailure(item);
-    const cls = item.pending ? (item.running ? "running" : "waiting") : failed ? "failed" : item.failed ? "neutral" : "ok";
+    const cls = item.pending ? (item.running ? "running" : item.held ? "held" : "waiting") : failed ? "failed" : item.failed ? "neutral" : "ok";
     const mark = item.pending ? "" : item.undone ? ICONS.undo : item.runOutcome === "stopped" ? ICONS.pause : item.failed ? ICONS.cross : ICONS.check;
     const acts = item.change && !item.pending
       ? `<span class="acts">${item.previewable ? `<button data-preview-file="${escape(item.path)}" title="Open in Solder Live Preview" aria-label="Preview: ${escape(item.path)}">Preview</button>` : ""}` +
@@ -2358,7 +2448,7 @@
     const inner = `<span class="mark">${mark}</span>${said ? `<span class="sr-only">${said}</span>` : ""}<span class="label" title="${escape(label)}">${stepLabel(item, label)}</span>` +
       `${hasOut ? ICONS.more : ""}${time}`;
     const toggle = hasOut ? `<button class="step-toggle" data-step="${escape(item.id)}" aria-expanded="${shown}">${inner}</button>` : `<span class="step-toggle">${inner}</span>`;
-    return `<div class="step ${cls}${item.undone ? " undone" : ""}${shown ? " open" : ""}" data-enter="i:${escape(item.id)}"><div class="step-head"${settled}>` +
+    return `<div class="step ${cls}${item.undone ? " undone" : ""}${shown ? " open" : ""}" data-step-id="${escape(item.id)}" data-enter="i:${escape(item.id)}"><div class="step-head"${settled}>` +
       `${toggle}${acts}</div>${body}${steered}</div>`;
   }
 
@@ -2408,6 +2498,8 @@
    * @type {Map<string, {selected: number[], text: string, submitting?: boolean, error?: string}>} */
   const askDrafts = new Map();
   let renderedAskKey = "";
+  let renderedAskChat = "";
+  let renderedAskIndex = 0;
   let askStoppedKey = "";
   /** @type {any} */
   let activeAskCard = null;
@@ -2518,6 +2610,8 @@
         dock.classList.add("hidden");
         dock.textContent = "";
         renderedAskKey = "";
+        renderedAskChat = "";
+        renderedAskIndex = 0;
         activeAskCard = null;
         if (hadFocus && input && typeof input.focus === "function") input.focus();
       }
@@ -2533,7 +2627,12 @@
     }
 
     const hadFocusInDock = dock.contains(document.activeElement);
+    const total = Number(card.total) || 1;
+    const idxNow = Number(card.index) || 1;
+    const advancing = renderedAskChat === chatId && renderedAskIndex > 0 && idxNow > renderedAskIndex;
     renderedAskKey = key;
+    renderedAskChat = chatId;
+    renderedAskIndex = idxNow;
     activeAskCard = card;
     askStoppedKey = "";
 
@@ -2546,7 +2645,7 @@
 
     dock.textContent = "";
     const wrap = document.createElement("div");
-    wrap.className = "ask-card";
+    wrap.className = advancing ? "ask-card advancing" : "ask-card";
     wrap.dataset.askId = String(card.id || "");
     wrap.dataset.askChat = String(chatId);
     wrap.dataset.askKey = key;
@@ -2558,8 +2657,6 @@
     title.className = "ask-title";
     title.setAttribute("role", "status");
     title.setAttribute("aria-live", "polite");
-    const total = Number(card.total) || 1;
-    const idxNow = Number(card.index) || 1;
     title.textContent = total > 1 ? `Question ${idxNow} of ${total}` : "Question";
     head.appendChild(title);
     if (total > 1) {
@@ -3896,7 +3993,7 @@
   // One word per tick, each fading in where it lands in the formatted text. Only a backlog (a burst from
   // the gateway, or the reply already finished) speeds it up, so the text never falls far behind.
 
-  const FADE_MS = 900; // keep in step with .fade in panel.css
+  const FADE_MS = 380; // keep in step with .fade in panel.css
   const TICK_MS = 30;
   const reveal = { received: "", shown: "", buffer: "", headLen: 0, headHtml: "", /** @type {{text: string, born: number}[]} */ spans: [],
     /** @type {any} */ timer: null, /** @type {any} */ pending: null };

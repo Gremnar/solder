@@ -706,7 +706,7 @@ class SolderPanel {
         this.resetTests();
         this.resetRuns();
         this._clearLiveTimer();
-        this._stepPostQueued = false;
+        if (this._stepPostQueued) { clearImmediate(this._stepPostQueued); this._stepPostQueued = null; }
         if (this._clipboard?.timer) { clearTimeout(this._clipboard.timer); this._clipboard = null; }
         this.settingsScreen.close();
         this.setup.dispose();
@@ -1409,20 +1409,35 @@ class SolderPanel {
 
   host(/** @type {any} */ run = null) {
     const tools = run?.tools || this.tools;
-    /** @type {{homes:Map<string,string>, plain:Set<string>, current:boolean, files:Map<any,any>, rules:Map<string, Promise<boolean>>, prior?:Promise<any>}|undefined} */
+    /** @type {{homes:Map<string,string>, plain:Set<string>, current:boolean, files:Map<any,any>, rules:Map<string, Promise<boolean>>}|undefined} */
     let reads;
+    /** Single-dispatch resolved-path cache from needsApproval -> lockPaths/guard/runTool (discarded after approval wait). @type {WeakMap<object, {name:string, file:any}>} */
+    const dispatchResolved = new WeakMap();
     return {
-      // Start with the first pin's stat off-host. Resolve the live roots and paths together, then
-      // discard the checks before any promise continues (including an approval or another group).
-      prepareReads: async () => {
-        const first = tools.location?.roots?.[0];
-        const stat = first && await fs.promises.stat(first, { bigint: true }).catch(() => undefined);
+      // Resolve pinned folders and candidate read_file targets asynchronously off the host thread so
+      // launching 8 parallel reads never blocks the Extension Host event loop on slow shares.
+      prepareReads: async (/** @type {any[]} */ candidates = [], /** @type {AbortSignal|undefined} */ signal = undefined) => {
+        const homes = new Map();
+        const asyncWalks = new Map();
+        const current = !tools.location || await tools.location.currentAsync(homes, signal);
+        /** @type {Map<any, any>} */
+        const files = new Map();
+        if (current && Array.isArray(candidates) && candidates.length && tools.resolveAsync) {
+          await Promise.all(candidates.map(async (args) => {
+            if (!args || typeof args !== "object" || !args.path) return;
+            try {
+              const file = await tools.resolveAsync(args.path, homes, asyncWalks, signal);
+              files.set(args, file);
+            } catch { /* let readFile surface its normal validation error */ }
+          }));
+        }
         return (/** @type {() => Promise<any>} */ start) => {
-          const homes = new Map();
-          const current = !tools.location || tools.location.current(homes, stat);
-          reads = { homes, plain: new Set(), current, files: new Map(), rules: new Map() };
+          reads = { homes, plain: new Set(), current, files, rules: new Map() };
           try { return start(); } finally { reads = undefined; }
         };
+      },
+      commitRules: (/** @type {any} */ chat, /** @type {any} */ result) => {
+        tools.commitPendingRules?.(chat, result);
       },
       brain: this.brainService?.engineAdapter(),
       systemPrompt: async (/** @type {any} */ chat, /** @type {any} */ step = undefined) => systemPrompt(
@@ -1515,16 +1530,24 @@ class SolderPanel {
           if (tools.location && !tools.location.current()) return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
           return await this.runSubagentFor(run, args, ctx);
         }
-        const locks = tools.lockPaths(name, args);
+        const preEntry = !ctx.waitedApproval && !ctx.reason && args && typeof args === "object" ? dispatchResolved.get(args) : undefined;
+        if (args && typeof args === "object") dispatchResolved.delete(args);
+        const preResolved = preEntry && preEntry.name === name ? preEntry.file : undefined;
+        const locks = tools.lockPaths(name, args, preResolved);
         const needsStamp = ctx.stamp !== undefined || !!ctx.reason || name === "move_item" || name === "remove_item";
-        const stamp = ctx.stamp !== undefined ? ctx.stamp : (needsStamp ? tools.approvalStamp(name, args) : undefined);
+        const stamp = ctx.stamp !== undefined ? ctx.stamp : (needsStamp ? tools.approvalStamp(name, args, preResolved) : undefined);
         const readHomes = name === "read_file" ? reads?.homes ?? new Map() : undefined;
         /** @type {any} */
-        let resolvedEdit;
-        const guard = () => {
+        let resolvedEdit = preResolved;
+        let locationVerified = false;
+        const guard = (recheck = false) => {
           if (ctx.signal?.aborted) return { failed: true, output: TEXTS.notRunStopped, summary: "Stopped" };
-          if (tools.location && !(lookup && reads ? reads.current : tools.location.current(readHomes))) {
-            return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
+          // Skip repeating synchronous location.current() inside the same single dispatch (when no approval waited).
+          if (tools.location && !(recheck && locationVerified && !ctx.waitedApproval && !ctx.reason)) {
+            if (!(lookup && reads ? reads.current : tools.location.current(readHomes))) {
+              return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
+            }
+            locationVerified = true;
           }
           // Check before admission and again after edit preflight yields, never partway through a save.
           if (locks.length && ctx.mayStart && !ctx.mayStart()) {
@@ -1533,18 +1556,23 @@ class SolderPanel {
           if (locks.length && readOnly()) return { failed: true, output: TEXTS.readOnly, summary: "Read-only" };
           if (name === "remove_item" && !ctx.reason) {
             // A missing path never reaches delete, even if it appears while we wait.
-            const target = tools.resolve(args.path);
+            const target = (!recheck && preResolved) || tools.resolve(args.path);
             try { fs.lstatSync(target.full); }
             catch (error) {
               if (/** @type {any} */ (error).code === "ENOENT") return { failed: true, summary: "Missing file", output: RESULTS.error(RESULTS.missing(target.shown)) };
             }
             return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
           }
-          const edit = tools.editTarget?.(name, args);
+          const canReuseEdit = !ctx.waitedApproval && !ctx.reason && resolvedEdit && (name === "edit_file" || name === "write_file" || name === "symbols");
+          const edit = canReuseEdit ? resolvedEdit : tools.editTarget?.(name, args);
           resolvedEdit = edit;
           // read_file makes this check on the very file it is about to stat.
-          if (!readHomes && tools.needsApproval(name, args, false, edit) !== (ctx.reason ?? null)) {
-            return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
+          if (!readHomes) {
+            if (recheck && canReuseEdit && stamp === undefined && (name === "edit_file" || name === "write_file")) {
+              if (tools.dirty?.(edit.full)) return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
+            } else if (tools.needsApproval(name, args, false, edit) !== (ctx.reason ?? null)) {
+              return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
+            }
           }
           if (stamp !== undefined && tools.approvalStamp(name, args, edit) !== stamp) {
             return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
@@ -1554,13 +1582,11 @@ class SolderPanel {
         const res = await this.pathLock.withPaths(locks, async () => {
           // Let input queued during preflight run before a fresh locked check.
           if (locks.length || (lookup && !reads)) await new Promise(resolve => setImmediate(resolve));
-          const denied = guard();
+          const denied = guard(false);
           if (denied) return denied;
-          if (name !== "read_file" || !reads) return tools.run(name, args, { ...ctx, guard, resolved: resolvedEdit, readHomes });
-          // Probe in parallel, but attach each new rule to the first successful read in request order.
-          const work = tools.run(name, args, { ...ctx, readHomes, readFile: reads.files.get(args), rules: reads.rules, prior: reads.prior });
-          reads.prior = Promise.allSettled([reads.prior, work]);
-          return work;
+          if (name !== "read_file" || !reads) return tools.run(name, args, { ...ctx, guard: () => guard(true), resolved: resolvedEdit, ...(name === "read_file" && preResolved ? { readFile: preResolved } : {}), readHomes });
+          // Run parallel reads freely without blocking on earlier reads; Engine._batch claims subfolder rules in request order.
+          return tools.run(name, args, { ...ctx, readHomes, readFile: reads.files.get(args), rules: reads.rules, deferRules: true });
         }, ctx.signal)
           .catch((error) => {
             if (ctx.signal?.aborted && error === ctx.signal.reason) return guard();
@@ -1606,12 +1632,24 @@ class SolderPanel {
       },
       settleEdits: (/** @type {string} */ group) => tools.settleEdits(group),
       needsApproval: (/** @type {string} */ name, /** @type {any} */ args) => {
-        if (!reads || name !== "read_file") return tools.needsApproval(name, args);
-        if (!reads.current) return null;
-        let file;
-        try { file = tools.resolve(args.path, reads.homes, reads.plain); } catch { return null; }
-        if (file.inside) reads.files.set(args, file);
-        return tools.needsApproval(name, args, false, file);
+        if (reads && name === "read_file") {
+          if (!reads.current) return null;
+          let file = reads.files.get(args);
+          if (!file) {
+            try { file = tools.resolve(args.path, reads.homes, reads.plain); } catch { return null; }
+            if (file.inside) reads.files.set(args, file);
+          }
+          return tools.needsApproval(name, args, false, file);
+        }
+        if ((name === "edit_file" || name === "write_file" || name === "symbols" || name === "read_file") && args && typeof args === "object" && args.path) {
+          let file;
+          try { file = tools.resolve(args.path); } catch { return null; }
+          const reason = tools.needsApproval(name, args, false, file);
+          if (!reason) dispatchResolved.set(args, { name, file });
+          else dispatchResolved.delete(args);
+          return reason;
+        }
+        return tools.needsApproval(name, args);
       },
       save: (/** @type {any} */ chat) => run?.note ? run.note.save(chat) : this.store.save(chat),
       get inspectChanges() { return run?.visual?.inspectChanges.bind(run.visual); },
@@ -3941,7 +3979,8 @@ class SolderPanel {
         if (!event.id || event.name === "delegate" || event.name === "run" || event.name === "run_tests") return;
         const steps = active.steps ??= new Map();
         if (event.uncertain) {
-          steps.delete(event.id);
+          // Never delete step state back to hollow "waiting"; keep it settled/held until budget resolves.
+          steps.set(event.id, { status: "held", ms: typeof event.ms === "number" ? event.ms : null });
         } else {
           const runOutcome = event.failed ? inactiveStep(String(event.summary || ""), String(event.output || "")) : undefined;
           steps.set(event.id, {
@@ -4032,6 +4071,10 @@ class SolderPanel {
         if (active.finishing && active.chat.messages.length === active.publishedCount) return;
         if (!isViewed && newest?.role === "tool") return;
         if (isViewed) this._itemsGen++;
+        if (newest?.role === "tool") {
+          this._schedulePost();
+          return;
+        }
         break;
       }
       case "command-queued":
@@ -6467,13 +6510,11 @@ class SolderPanel {
     return `${chat.id}|${this._itemsGen}|${this._itemsExtra}|${msgs.length}|${last?.role || ""}|${lastLen}|${lastCalls}|${chat.compaction?.through ?? -1}|${chat.compaction?.summary?.length ?? 0}|${run ? 1 : 0}|${run ? run.running : ""}|${run ? run.runningSince : 0}|${run ? run.queuedCommand || "" : ""}|${runApprovals}|${runSteps}|${chat.forkedFrom?.title || ""}`;
   }
 
-  /** Coalesce synchronous bursts of per-step progress events (e.g. parallel read launches) into one panel post. */
+  /** Coalesce synchronous and microtask bursts of per-step progress / end-of-batch tool messages into one panel post. */
   _schedulePost() {
     if (this._stepPostQueued) return;
-    this._stepPostQueued = true;
-    queueMicrotask(() => {
-      if (!this._stepPostQueued) return;
-      this._stepPostQueued = false;
+    this._stepPostQueued = setImmediate(() => {
+      this._stepPostQueued = null;
       this.post();
     });
   }
@@ -6537,7 +6578,7 @@ class SolderPanel {
   }
 
   post() {
-    this._stepPostQueued = false;
+    if (this._stepPostQueued) { clearImmediate(this._stepPostQueued); this._stepPostQueued = null; }
     this.updateStatusBar(); // the chat shown may have changed (opened, new, deleted): the bar is that chat's
     if (!this.view) return;
     if (this.view.visible === false) { this._dirtyPost = true; return; }
@@ -6848,6 +6889,11 @@ class SolderPanel {
           outRev: `p:${live.failed ? 1 : 0}:${String(live.output || "").length}:${String(live.summary || "")}`,
           ms: typeof live.ms === "number" ? live.ms : null,
         });
+      } else if (live?.status === "held") {
+        step.pending = true;
+        step.running = false;
+        step.held = true;
+        step.hasOutput = false;
       } else if (live?.status === "running") {
         step.running = true;
         step.since = live.since;

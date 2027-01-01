@@ -656,9 +656,9 @@ test("exclusive create, provider rejection, diagnostics failure and shared fork 
   const api = vscodeStub.workspace.fs;
   const mkdir = api.createDirectory, apply = vscodeStub.workspace.applyEdit;
   try {
-    const file = path.join(top, "a.txt");
+    const file = path.join(top, "sub", "a.txt");
     const args = { path: file, content: "replacement" };
-    api.createDirectory = async () => { fs.writeFileSync(file, "competitor"); };
+    api.createDirectory = async () => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, "competitor"); };
     await assert.rejects(tools.writeFile(args, chat));
     assert.equal(fs.readFileSync(file, "utf8"), "competitor");
     api.createDirectory = mkdir;
@@ -718,12 +718,14 @@ test("a panel read resolves once at admission, sees later disk and rule changes,
     fs.mkdirSync(path.join(top, "outside"));
     fs.writeFileSync(path.join(top, "outside", "a.ps1"), "private");
     docs.length = 0;
-    const open = vscodeStub.workspace.openTextDocument;
-    t.mock.method(vscodeStub.workspace, "openTextDocument", async (/** @type {any} */ uri) => {
-      const document = await open(uri);
-      fs.renameSync(dir, path.join(root, "old"));
-      fs.symlinkSync(path.join(top, "outside"), dir, "junction");
-      return document;
+    const readFile = fs.promises.readFile;
+    t.mock.method(fs.promises, "readFile", async (/** @type {any} */ p, /** @type {any} */ opts) => {
+      const data = await readFile(p, opts);
+      if (String(p).toLowerCase() === file.toLowerCase()) {
+        fs.renameSync(dir, path.join(root, "old"));
+        fs.symlinkSync(path.join(top, "outside"), dir, "junction");
+      }
+      return data;
     });
     const redirected = await host.runTool("read_file", args, ctx);
     assert.ok(redirected.failed && redirected.output.includes(TEXTS.targetChanged));
@@ -2670,6 +2672,11 @@ test("Undo refuses remapped share destinations (edit, create, nameLost, nameBack
       const m = mapVirtual(p);
       if (m.kind === "escaped") throw Object.assign(new Error("synthetic escape"), { code: "EACCES" });
       return origPLstat.call(this, m.real, ...rest);
+    });
+    const origPRead = patch(fs.promises, "readFile", async function (/** @type {any} */ p, /** @type {any[]} */ ...rest) {
+      const m = mapVirtual(p);
+      if (m.kind === "escaped") throw Object.assign(new Error("synthetic escape"), { code: "EACCES" });
+      return origPRead.call(this, m.real, ...rest);
     });
 
     const storage = fs.mkdtempSync(path.join(os.tmpdir(), "solder-undo-remap-st-"));

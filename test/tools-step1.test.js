@@ -613,7 +613,7 @@ test("SIM-026: symbols references previews scratch/attached/live buffers, labels
 
 test("the diagnostics waits are the real ones unless a test passes shorter", () => {
   const store = { globalStorageUri: { fsPath: path.join(os.tmpdir(), "solder-waits-unused") }, subscriptions: [] };
-  assert.deepEqual({ ...new WorkspaceTools(/** @type {any} */ (store)).waits }, { edit: 2500, short: 600, problems: 1500, cold: 4000, unknown: 2000, settle: 250 });
+  assert.deepEqual({ ...new WorkspaceTools(/** @type {any} */ (store)).waits }, { edit: 1200, short: 600, problems: 1500, cold: 4000, unknown: 600, settle: 250 });
   const quick = new WorkspaceTools(/** @type {any} */ (store), { waits: { edit: 5 } });
   assert.deepEqual([quick.waits.edit, quick.waits.cold], [5, 4000]);
 });

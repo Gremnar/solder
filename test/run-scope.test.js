@@ -261,13 +261,16 @@ test("hard links reject both nominal owners and cannot appear during a path lock
 
 test("a different resolved path after directory creation stops the exact write at commit", async t => {
   const { a, panel, host, ctx, requests } = fixture(t);
-  const exactScope = { ...host.editScope(job.paths), model: "model-a" };
+  const subWrite = { name: "write_file", id: "w", arguments: JSON.stringify({ path: "sub/result.txt", content: "ok" }) };
+  const subJob = { ...job, paths: ["sub/result.txt"] };
+  panel.client = () => ({ reply: async (/** @type {any} */ req) => { requests.push(req); return reply(req.messages.at(-1).role === "tool" ? [] : [subWrite]); } });
+  const exactScope = { ...host.editScope(subJob.paths), model: "model-a" };
   let changed = false;
   t.mock.method(api.workspace.fs, "createDirectory", async () => {
     changed = true;
-    panel.tools.canonical = (/** @type {string} */ p) => p === path.join(a, job.paths[0]) ? path.join(a, "other.txt") : p;
+    panel.tools.canonical = (/** @type {string} */ p) => p === path.join(a, subJob.paths[0]) ? path.join(a, "other.txt") : p;
   });
-  const result = await host.runTool("delegate", job, { ...ctx, exactScope });
+  const result = await host.runTool("delegate", subJob, { ...ctx, exactScope });
   assert.ok(changed);
   assert.equal(result.failed, true);
   assert.deepEqual(fs.readdirSync(a), []);
@@ -1292,14 +1295,15 @@ test("steering during a folder lock wait skips the queued write before it reache
 
 test("a steer queued during write preflight still arrives before the file is created", async t => {
   const { a, panel, host, chat } = fixture(t);
+  const subWrite = { name: "write_file", id: "w", arguments: JSON.stringify({ path: "sub/result.txt", content: "ok" }) };
   const requests = /** @type {any[]} */ ([]);
   const engine = new Engine({ host, settings: panel.settings, onEvent() {},
-    client: { async reply(req) { requests.push(req); return reply(requests.length === 1 ? [write] : []); } } });
+    client: { async reply(req) { requests.push(req); return reply(requests.length === 1 ? [subWrite] : []); } } });
   t.mock.method(api.workspace.fs, "createDirectory", async () => {
     setImmediate(() => engine.steer("Keep the original."));
   });
   await engine.ask(chat, "Write the result.");
-  assert.equal(fs.existsSync(path.join(a, "result.txt")), false);
+  assert.equal(fs.existsSync(path.join(a, "sub", "result.txt")), false);
   assert.equal(requests.length, 2);
   assert.match(requests[1].messages.at(-1).content, /Keep the original/);
 });

@@ -677,3 +677,80 @@ test("budget-uncertain parallel reads withhold premature green checks and file o
     await exec;
   }
 });
+
+test("8-call parallel read_file batch emits live checkmarks for #4..#8 before #1..#3 finish without reverting to waiting, decouples subfolder AGENTS.md ordering, and uses async preflight", async (t) => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "solder-bp-8call-"));
+  t.after(() => { activeWs = ""; fs.rmSync(root, { recursive: true, force: true, maxRetries: 4 }); });
+  const deep = path.join(root, "a", "b", "c", "d");
+  fs.mkdirSync(deep, { recursive: true });
+  fs.writeFileSync(path.join(root, "a", "b", "AGENTS.md"), "Subfolder rule for batch.\n");
+  for (let i = 1; i <= 8; i++) fs.writeFileSync(path.join(deep, `f${i}.ps1`), `function Invoke-Step${i} { return ${i} }\n`);
+
+  const { panel, chat, tools } = makeHarness(root);
+  const childTools = tools.forChat(chat);
+  const gates = [1, 2, 3].map(() => gate());
+  const origRead = childTools.readResolved.bind(childTools);
+  childTools.readResolved = async (file, args, c, signal, bytes, ctx) => {
+    const m = /f([123])\.ps1$/.exec(file.shown);
+    if (m) await gates[Number(m[1]) - 1].promise;
+    return origRead(file, args, c, signal, bytes, ctx);
+  };
+  panel.toolsFor = () => childTools;
+
+  // Count synchronous workspace lstat/realpath calls during batch launch & execution.
+  const origLstatSync = fs.lstatSync;
+  const origRealNative = fs.realpathSync.native;
+  let syncPreflightCalls = 0;
+  const inRoot = (/** @type {any} */ p) => typeof p === "string" && path.resolve(p).toLowerCase().startsWith(root.toLowerCase());
+  t.mock.method(fs, "lstatSync", (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+    if (inRoot(p)) syncPreflightCalls++;
+    return origLstatSync.call(fs, p, ...rest);
+  });
+  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+    if (inRoot(p)) syncPreflightCalls++;
+    return origRealNative.call(fs.realpathSync, p, ...rest);
+  });
+
+  /** @type {string[][]} */
+  const history = [];
+  const origPost = panel.tryPost;
+  panel.tryPost = (_v, msg) => {
+    if (msg.type === "state" && Array.isArray(msg.chat?.items)) {
+      const row = msg.chat.items.filter((/** @type {any} */ i) => i.kind === "step")
+        .map((/** @type {any} */ s) => s.pending ? (s.running ? "RUN" : s.held ? "HELD" : "WAIT") : (s.failed ? "FAIL" : "DONE"));
+      if (row.length === 8) history.push(row);
+    }
+    return origPost(_v, msg);
+  };
+
+  let turn = 0;
+  panel.replyFor = async () => ++turn === 1 ? {
+    content: "",
+    calls: Array.from({ length: 8 }, (_, i) => ({ id: `c${i + 1}`, name: "read_file", arguments: JSON.stringify({ path: `a/b/c/d/f${i + 1}.ps1` }) })),
+    finishReason: "tool_calls", usage: { prompt_tokens: 60, completion_tokens: 30 }, ms: 10,
+  } : { content: "All 8 done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 120, completion_tokens: 5 }, ms: 10 };
+
+  const run = panel.beginRun(chat, { tools: childTools });
+  const exec = panel.executeRun(run, () => run.engine.ask(chat, "Read 8 files in parallel"));
+
+  // Calls #4..#8 MUST settle with live checkmarks while #1..#3 are still held!
+  const mid = await until(() => {
+    const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+    return steps.length === 8 && steps.slice(3).every((/** @type {any} */ s) => !s.pending && !s.failed) ? steps : null;
+  });
+  assert.ok(mid, "calls #4..#8 show live checkmarks immediately while #1..#3 remain running");
+  assert.deepEqual(mid.slice(0, 3).map((/** @type {any} */ s) => s.pending && s.running), [true, true, true], "#1..#3 remain spinning");
+  assert.equal(syncPreflightCalls, 0, "async parallel-read preflight avoids sync lstatSync/realpathSync.native on workspace");
+
+  // No step may ever revert from RUN back to WAIT!
+  const reverted = history.some((row, idx) => idx > 0 && row.some((st, col) => st === "WAIT" && history.slice(0, idx).some((prev) => prev[col] === "RUN")));
+  assert.equal(reverted, false, "running steps never revert to hollow waiting");
+
+  for (const g of gates) g.resolve();
+  await exec;
+
+  const toolMsgs = chat.messages.filter((m) => m.role === "tool");
+  assert.equal(toolMsgs.length, 8);
+  const ruleOwners = toolMsgs.filter((m) => /Subfolder rule for batch\./.test(m.content)).map((m) => m.tool_call_id);
+  assert.deepEqual(ruleOwners, ["c1"], "first eligible read in request order still claims subfolder AGENTS.md once");
+});

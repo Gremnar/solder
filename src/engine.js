@@ -164,10 +164,11 @@ function estimate(text) {
  *   changePaths?(paths: string[]): string[],
  *   resolveScope?(paths: string[]): string[] | {error: string},
  *   approvalStamp?(name: string, args: any): string,
- *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: string, mayStart?: () => boolean, exactScope?: import("./coordination.js").Scope & {model:string}, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
+ *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: string, waitedApproval?: boolean, mayStart?: () => boolean, exactScope?: import("./coordination.js").Scope & {model:string}, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
  *   settleEdits?(group: string): Promise<{path: string, text: string, summary: string}[]>,
  *   needsApproval(name: string, args: any): string | null,
- *   prepareReads?(): Promise<(start: () => Promise<ToolResult>) => Promise<ToolResult>>,
+ *   prepareReads?(candidates?: any[], signal?: AbortSignal): Promise<(start: () => Promise<ToolResult>) => Promise<ToolResult>>,
+ *   commitRules?(chat: Chat, result: ToolResult): void,
  *   brain?: any,
  *   save(chat: Chat): Promise<void>,
  *   inspectChanges?(changes: any[], signal: AbortSignal): Promise<{content: string, image: any} | null>,
@@ -1098,11 +1099,22 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const ahead = new Map();
     let currentIndex = 0;
     const maxStepChars = resultCap + 256;
+    const readEstimateCap = Math.min(maxStepChars, 25_000, Math.floor(batchLimit / 4.4));
     /** @type {Map<number, number>} */
     const resolvedChars = new Map();
     /** @type {Map<number, {id: string, name: string, result: ToolResult}>} */
     const heldDone = new Map();
-    /** Whether a resolved parallel read is guaranteed to fit under `batchLimit` regardless of still-pending earlier calls. @param {number} at */
+    /** Realistic worst-case char estimate for an unresolved earlier sibling so 8-call parallel reads don't stall at call #4. @param {number} j */
+    const unknownEstimate = (j) => {
+      if (calls[j].function.name === "read_file") {
+        const a = parsedAll[j].args;
+        const s = Number(a?.start_line), e = Number(a?.end_line);
+        if (s > 0 && e >= s) return Math.min(readEstimateCap, (e - s + 1) * 160 + 256);
+        return readEstimateCap;
+      }
+      return maxStepChars;
+    };
+    /** Whether a resolved parallel read is expected to fit under `batchLimit` given still-pending earlier calls. @param {number} at */
     const canFit = (at) => {
       if (at <= currentIndex) return true;
       const callName = calls[at].function.name;
@@ -1110,7 +1122,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       let worst = batchChars;
       for (let j = currentIndex; j < at; j++) {
         const known = resolvedChars.get(j);
-        worst += known !== undefined ? known : maxStepChars;
+        worst += known !== undefined ? known : unknownEstimate(j);
         if (worst >= batchLimit) return false;
       }
       return worst < batchLimit;
@@ -1386,7 +1398,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         } else if (name !== "delegate" && isReadOnlyCall(name, parsed.args) && batchChars >= batchLimit) {
           // One started beside the others before the limit was reached: its output isn't sent, but what came with it to
           // keep (a folder's instructions, given once) still is.
-          const kept = ahead.has(index) ? (await ahead.get(index))?.keep : "";
+          const aheadRes = ahead.has(index) ? await ahead.get(index) : null;
+          if (aheadRes) this.host.commitRules?.(chat, aheadRes);
+          const kept = aheadRes?.keep;
           result = { output: TEXTS.notRunFull, summary: "Not run: " + label, failed: true, ...(kept ? { keep: kept } : {}) };
         } else if (!isReadOnlyCall(name, parsed.args) && name !== "delegate" && standInArgument(parsed.args)) {
           // A note Solder once put in old calls, sent back as the text of a change: never run (it went into a file once).
@@ -1437,8 +1451,16 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             return work;
           };
           if (!started && this.host.prepareReads && (name === "read_file" || name === "find_files")) {
+            // Collect contiguous read_file look-ahead candidates so prepareReads resolves all of them asynchronously.
+            /** @type {any[]} */
+            const readArgs = [];
+            for (let at = index; at < calls.length && readArgs.length < READS_AT_ONCE; at++) {
+              const n = calls[at].function.name;
+              if (!within[at] || parsedAll[at].problem || !TOGETHER.has(n)) break;
+              if (n === "read_file") readArgs.push(parsedAll[at].args);
+            }
             // Yield before the decision. Stop can finish even if the first folder lookup stalls.
-            const launch = await untilStopped(this.host.prepareReads(), signal);
+            const launch = await untilStopped(this.host.prepareReads(readArgs, signal), signal);
             if (signal.aborted) result = { output: TEXTS.stoppedRunning, summary: label + " · stopped", failed: true };
             else if (this.steers.length) result = { output: TEXTS.notRunSteered, summary: "Not run: " + label, failed: true };
             else result = await launch(start);
@@ -1465,6 +1487,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         if (ahead.has(index) && parsed.ignored?.length) result = { ...result, output: result.output + "\n\n" + TEXTS.ignored(name, parsed.ignored) };
         // `keep` (a folder's AGENTS.md, your note) isn't tool output: it survives the result being cut.
         reconcile(index, result);
+        if (!result.failed && !signal.aborted) this.host.commitRules?.(chat, result);
         if (isEditDelegate(index) && decision !== "duplicate" && !signal.aborted) {
           dependencies.editor(parsed.args.paths, result);
         }
@@ -2087,7 +2110,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     this.emit({ type: "running", chat: chat.id, id, label, since: began });
     let result;
     try {
-      const work = this.host.runTool(name, args, { chat, signal, callId: id, edit, reason, stamp, onChange, exactScope,
+      const work = this.host.runTool(name, args, { chat, signal, callId: id, edit, reason, stamp, waitedApproval: !!reason, onChange, exactScope,
         mayStart: () => !this.steers.length });
       // Stop ends the wait for a read-only call at once; mutating calls (including edit subagents) finish unwinding so Undo keeps every backup.
       result = name !== "delegate" && isReadOnlyCall(name, args) ? await untilStopped(work, signal) : await work;

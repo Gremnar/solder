@@ -64,6 +64,7 @@ svg circle { fill: currentColor; stroke: none; }
 @keyframes menuDown { from { opacity: 0; transform: translateY(-4px) scale(0.98); } }
 @keyframes menuUp { from { opacity: 0; transform: translateY(4px) scale(0.98); } }
 @keyframes itemIn { from { opacity: 0; transform: translateY(-2px); } }
+@keyframes expandGrid { from { grid-template-rows: 0fr; opacity: 0; } to { grid-template-rows: 1fr; opacity: 1; } }
 @keyframes wipe { from { opacity: 0; clip-path: inset(0 0 100% 0); transform: translateY(-3px); } }
 @keyframes shake { 20% { transform: translateX(-4px); } 40% { transform: translateX(4px); } 60% { transform: translateX(-2px); } 80% { transform: translateX(1px); } }
 @keyframes grow { from { transform: scaleX(0); } }
@@ -187,8 +188,8 @@ svg circle { fill: currentColor; stroke: none; }
   mask-image: linear-gradient(to bottom, transparent 0, black 10px, black calc(100% - 14px), transparent 100%);
 }
 #transcript.swap { animation: appear var(--t) ease; }
-/* Offscreen transcript blocks skip layout & paint until scrolled near the viewport. */
-#transcript > :is(.answer, .turn-fold, .steps, .note-fold) { content-visibility: auto; contain-intrinsic-size: auto 80px; }
+/* Offscreen folded transcript blocks skip layout & paint until scrolled near the viewport (avoid active .steps to prevent scroll-thumb jitter). */
+#transcript > :is(.turn-fold, .note-fold) { content-visibility: auto; contain-intrinsic-size: auto 40px; }
 .load-earlier { display: flex; align-items: center; justify-content: center; gap: 8px; margin: 2px 0 12px; font-size: 0.86em; color: var(--muted); }
 .load-earlier button { padding: 3px 10px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted);
   transition: background var(--t-fast) ease, border-color var(--t-fast) ease, color var(--t-fast) ease; }
@@ -304,6 +305,7 @@ body.in-setup #pet { display: none; }
 .step.failed .mark { background: color-mix(in srgb, var(--bad) 16%, var(--bg)); color: var(--bad); }
 .step.neutral .mark { background: color-mix(in srgb, var(--muted) 14%, var(--bg)); color: var(--muted); }
 .step.waiting .mark { background: var(--bg); box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--muted) 55%, transparent); }
+.step.held .mark { background: color-mix(in srgb, var(--link) 18%, var(--bg)); box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--link) 55%, transparent); }
 .step.waiting.run-approval .mark { box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--warn) 80%, transparent); }
 .step.running .mark { background: var(--bg); }
 .step.undone .mark { background: color-mix(in srgb, var(--muted) 12%, var(--bg)); color: var(--muted); }
@@ -337,7 +339,7 @@ body.in-setup #pet { display: none; }
 .step .more { flex: none; width: 12px; height: 12px; opacity: 0; transform: rotate(-90deg); transition: opacity var(--t-fast) ease, transform var(--t) var(--ease); }
 .step-head:hover .more, .step-toggle:focus-visible .more { opacity: 0.7; }
 .step.open .more { opacity: 0.7; transform: none; }
-.step.open:has(> .out.enter) .more { animation: turn var(--t) var(--ease); }
+.step.open:has(.out-wrap.enter) .more { animation: turn var(--t) var(--ease); }
 @keyframes turn { from { transform: rotate(-90deg); } }
 .step .acts { display: flex; gap: 2px; }
 .step .time { flex: none; color: var(--muted); font-size: 0.8em; font-variant-numeric: tabular-nums; }
@@ -345,8 +347,11 @@ body.in-setup #pet { display: none; }
   transition: background var(--t-fast) ease, transform var(--t-fast) ease; }
 .step .acts button:hover { background: color-mix(in srgb, var(--link) 14%, transparent); }
 .step .acts button:active { transform: scale(0.94); }
+.step .out-wrap { display: grid; grid-template-rows: 1fr; margin: 3px 0 8px 28px; }
+.step .out-wrap.enter { animation: expandGrid 200ms var(--ease) both; animation-delay: var(--age, 0ms); }
+.step .out-wrap > pre.out { margin: 0; min-height: 0; max-height: 260px; }
+.step .out-wrap.enter > pre.out { overflow: hidden; }
 .step pre.out { margin: 3px 0 8px 28px; max-height: 260px; }
-.step pre.out.enter { animation: wipe 220ms var(--ease) both; animation-delay: var(--age, 0ms); }
 .step .steered { margin: 3px 0 8px 28px; padding: 5px 10px; border-radius: 0 var(--r-sm) var(--r-sm) 0; border-left: 2px solid var(--link);
   background: color-mix(in srgb, var(--link) 7%, transparent); white-space: pre-wrap; word-wrap: break-word; font-size: 0.92em; line-height: 1.45; }
 .step .steered .who { display: block; color: var(--muted); font-size: 0.85em; margin-bottom: 1px; }
@@ -378,7 +383,8 @@ body.vscode-high-contrast .to-bottom { box-shadow: none; border-color: var(--vsc
 .status .what { background: linear-gradient(90deg, var(--muted) 0 38%, var(--fg) 50%, var(--muted) 62% 100%) 0 0 / 250% 100%;
   -webkit-background-clip: text; background-clip: text; color: transparent; animation: sheen 2.4s linear infinite; }
 body.vscode-high-contrast .status .what { background: none; color: var(--fg); animation: none; }
-.status.fail { color: var(--bad); animation: failShake 320ms ease-out both; }
+.status.fail { color: var(--bad); }
+.status.fail.enter { animation: failShake 320ms ease-out both; animation-delay: var(--age, 0ms); }
 .status.fail .what { background: none; color: var(--bad); animation: none; font-weight: 500; }
 .status.fail .fail-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); flex: none; margin: 0 2px; }
 @keyframes failShake { 0%, 100% { transform: translateX(0); } 20% { transform: translateX(-3px); } 45% { transform: translateX(3px); } 70% { transform: translateX(-2px); } }
@@ -511,7 +517,6 @@ body.in-settings.vscode-high-contrast #transcript { -webkit-mask-image: none; ma
 .settings-panel { padding-top: 10px; }
 .settings-panel.swap { animation: appear var(--t) ease; }
 .settings-panel > .settings-section:first-of-type { margin-top: 0; padding-top: 0; border-top: 0; }
-@media (prefers-reduced-motion: reduce) { .settings-panel.swap { animation: none; } }
 .settings-notice:empty { margin: 0; }
 .settings-notice { margin: 0 0 10px; font-size: 0.88em; color: var(--muted); transition: color var(--t) var(--ease); }
 .settings-notice.ok { color: var(--ok); }
@@ -539,7 +544,6 @@ body.in-settings.vscode-high-contrast #transcript { -webkit-mask-image: none; ma
 .settings .status-pill.busy::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--link); animation: pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: 0.3; } }
 .settings .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-@media (prefers-reduced-motion: reduce) { .settings .saved, .settings .status-pill.busy::before { animation: none; } }
 body.in-setup #btn-new, body.in-setup #chat-title .chev { visibility: hidden; }
 .setup { padding: 14px 4px 20px; }
 .setup .progress { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
@@ -708,13 +712,13 @@ button.chip:active { transform: scale(0.95); }
 .chip.clear { width: 20px; padding: 0; justify-content: center; margin-left: -2px; }
 .chip.clear:hover { transform: rotate(90deg); }
 
-/* the fade-in, as Alloy's: each new word rises from the link colour and a slight blur */
+/* the fade-in, as Alloy's: each new word rises smoothly from the link colour without GPU blur passes */
 @keyframes fadeIn {
-  0% { opacity: 0; color: var(--vscode-textLink-foreground); filter: blur(1px); }
-  55% { opacity: 0.62; filter: blur(0.25px); }
-  100% { opacity: 1; color: inherit; filter: blur(0); }
+  0% { opacity: 0; color: var(--vscode-textLink-foreground); }
+  55% { opacity: 0.72; }
+  100% { opacity: 1; color: inherit; }
 }
-.fade { animation: fadeIn 0.9s cubic-bezier(0.25, 0.1, 0.25, 1) both; } /* FADE_MS in panel.js */
+.fade { animation: fadeIn 380ms cubic-bezier(0.25, 0.1, 0.25, 1) both; } /* FADE_MS in panel.js */
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 6px; }
 .row-pickers { display: flex; align-items: center; gap: 2px; flex: 1 1 120px; min-width: 0; }
 .row-acts { display: flex; align-items: center; gap: 4px; flex: none; margin-left: auto; }
@@ -743,7 +747,7 @@ button.chip:active { transform: scale(0.95); }
 #effort-menu button:is(:hover, :focus-visible) span:first-child { color: inherit; }
 
 .send { position: relative; flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 50%; background: var(--accent); color: var(--accent-fg);
-  border: 1px solid var(--vscode-button-border, transparent); animation: pop 220ms var(--spring);
+  border: 1px solid var(--vscode-button-border, transparent);
   transition: background var(--t-fast) ease, transform var(--t-fast) var(--ease), box-shadow var(--t) ease, opacity var(--t) ease; }
 .send:hover { background: var(--accent-hover); transform: translateY(-1px); box-shadow: 0 5px 12px -5px color-mix(in srgb, var(--accent) 80%, transparent); }
 .send:active { transform: scale(0.9); box-shadow: none; }
@@ -753,7 +757,7 @@ button.chip:active { transform: scale(0.95); }
 .send.idle:not(.stop) svg { transform: none; }
 .send.launch svg { animation: launch 300ms var(--ease); }
 .send:disabled { opacity: 0.4; cursor: default; }
-.send.stop { background: color-mix(in srgb, var(--fg) 9%, transparent); border: 1px solid var(--vscode-contrastBorder, color-mix(in srgb, var(--fg) 22%, transparent)); color: var(--fg); }
+.send.stop { background: color-mix(in srgb, var(--fg) 9%, transparent); border: 1px solid var(--vscode-contrastBorder, color-mix(in srgb, var(--fg) 22%, transparent)); color: var(--fg); animation: pop 220ms var(--spring); }
 .send.stop:hover { background: color-mix(in srgb, var(--fg) 15%, transparent); box-shadow: none; }
 .send.stop svg { width: 14px; height: 14px; }
 .send.stop svg rect { fill: currentColor; stroke: none; }
@@ -849,16 +853,6 @@ body.vscode-high-contrast #transcript { -webkit-mask-image: none; mask-image: no
   .status .what { background: none; color: var(--fg); animation: none; }
 }
 
-/* ---- reduced motion: everything lands at once ---- */
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 1ms !important; animation-delay: 0ms !important; animation-iteration-count: 1 !important;
-    transition-duration: 1ms !important; transition-delay: 0ms !important; scroll-behavior: auto !important;
-  }
-  .status .what { background: none; color: var(--muted); }
-  .send.stop::after { border-right-color: var(--link); border-bottom-color: var(--link); border-left-color: var(--link); opacity: 0.6; }
-}
-
 /* Assist models: tagged in the picker */
 #model-menu .tag { margin-left: 6px; padding: 0 5px; border-radius: 4px; font-size: 0.8em; border: 1px solid var(--line); color: var(--muted); }
 .banner.offer { flex-wrap: wrap; }
@@ -896,8 +890,11 @@ body.vscode-high-contrast #transcript { -webkit-mask-image: none; mask-image: no
   color: var(--link); border: 1px solid var(--vscode-contrastBorder, transparent); }
 .fold-undo:hover { background: var(--hover); }
 .fold-undo svg { width: 12px; height: 12px; }
-.fold-body { margin: 2px 0 0 4px; padding-left: 8px; border-left: 1px solid var(--line); animation: appear var(--t) ease; }
-@media (prefers-reduced-motion: reduce) { .fold-head .more { transition: none; } .fold-body { animation: none; } }
+.fold-wrap { display: grid; grid-template-rows: 1fr; }
+.fold-wrap.enter { animation: expandGrid 190ms var(--ease) both; animation-delay: var(--age, 0ms); }
+.fold-wrap > .fold-body { min-height: 0; }
+.fold-wrap.enter > .fold-body { overflow: hidden; }
+.fold-body { margin: 2px 0 0 4px; padding-left: 8px; border-left: 1px solid var(--line); }
 /* Settings sits in the bar beside More (it's the open screen while Settings or setup shows) */
 body.in-setup #btn-memory, body.in-setup #btn-settings { display: none; }
 /* the step limit: a pause, not a failure (Continue, or Stop here) */
@@ -1018,7 +1015,6 @@ body.in-setup #btn-new-more { visibility: hidden; }
 .switch[aria-checked="true"] > span { transform: translateX(12px); background: var(--accent-fg); }
 .switch[disabled] { opacity: 0.5; cursor: default; }
 body.vscode-high-contrast .switch { outline: 1px solid var(--vscode-contrastBorder); }
-@media (prefers-reduced-motion: reduce) { .switch, .switch > span { transition: none; } .status.fail, .menu .chat-dot.busy, .menu .chat-dot.waiting { animation: none; } }
 .settings .skill.off .skill-name, .settings .skill.off .hint, .projects .pskill.off .pskill-name, .projects .pskill.off .pskill-when, .projects .yskill.off .pskill-name, .projects .yskill.off .hint { opacity: 0.55; }
 .projects .pskill > summary .switch { align-self: center; }
 .projects .yskills { list-style: none; margin: 0 0 8px; padding: 0; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
@@ -1050,7 +1046,8 @@ body.vscode-high-contrast .switch { outline: 1px solid var(--vscode-contrastBord
 .ask-dock { margin-bottom: 8px; }
 .ask-dock.hidden { display: none; }
 .ask-card { display: flex; flex-direction: column; border-radius: var(--r); border: 1px solid color-mix(in srgb, var(--focus) 55%, var(--line));
-  background: var(--raised); box-shadow: 0 8px 20px -12px var(--shadow); overflow: hidden; }
+  background: var(--raised); box-shadow: 0 8px 20px -12px var(--shadow); overflow: hidden; animation: rise var(--t-slow) var(--ease) both; }
+.ask-card.advancing { animation: fromRight var(--t) var(--ease) both; }
 .ask-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px;
   border-bottom: 1px solid var(--hairline); }
 .ask-title { font-size: 0.85em; font-weight: 600; color: var(--muted); }
@@ -1122,6 +1119,16 @@ body.vscode-high-contrast :is(.ask-btn, .ask-history-summary):hover:not(:disable
 @media (forced-colors: active) {
   .ask-dot, .ask-dot.done, .ask-dot.current { forced-color-adjust: none; }
 }
+
+/* ---- reduced motion: consolidated global override so everything lands at once ---- */
 @media (prefers-reduced-motion: reduce) {
-  .ask-option, .ask-btn, .ask-history-summary .more { transition: none; }
+  *, *::before, *::after {
+    animation-duration: 1ms !important; animation-delay: 0ms !important; animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important; transition-delay: 0ms !important; scroll-behavior: auto !important;
+  }
+  .status .what { background: none; color: var(--muted); }
+  .send.stop::after { border-right-color: var(--link); border-bottom-color: var(--link); border-left-color: var(--link); opacity: 0.6; }
+  .settings-panel.swap, .settings .saved, .settings .status-pill.busy::before,
+  .status.fail, .menu .chat-dot.busy, .menu .chat-dot.waiting, .ask-card, .ask-card.advancing { animation: none; }
+  .fold-head .more, .switch, .switch > span, .ask-option, .ask-btn, .ask-history-summary .more { transition: none; }
 }

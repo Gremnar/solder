@@ -1711,3 +1711,106 @@ test("Brain inline editor survives Settings redraw and failed background overvie
   assert.match(afterMaintHtml, /Overlapping Maint Draft/, "typed title preserved across overlapping startMaintenance completion & revision refresh");
   assert.match(afterMaintHtml, /Typed while maintenance runs/, "typed body preserved across overlapping startMaintenance completion & revision refresh");
 });
+
+test("UI animation polish: keyed .step DOM patching preserves running spinners, fresh>4 keeps d: checkmarks, and CSS micro-interaction invariants hold", () => {
+  const s = loadPanel();
+  const css = fs.readFileSync(path.join(__dirname, "..", "media", "panel.css"), "utf8");
+  const js = fs.readFileSync(path.join(__dirname, "..", "media", "panel.js"), "utf8");
+
+  // 1. step() emits data-step-id for keyed patching, .held class (not hollow waiting), and .out-wrap for smooth expansion.
+  const runHtml = s.step({ kind: "step", id: "s1", name: "read_file", label: "read_file a.js", pending: true, running: true, since: Date.now() - 2000 });
+  assert.match(runHtml, /data-step-id="s1"/);
+  const heldHtml = s.step({ kind: "step", id: "s2", name: "read_file", label: "read_file b.js", pending: true, running: false, held: true });
+  assert.match(heldHtml, /class="step held"/, "held step uses .held instead of reverting to hollow waiting");
+  assert.doesNotMatch(heldHtml, /class="step waiting"/);
+
+  // 2. Keyed patchSteps reuses unchanged running .step element reference when a sibling finishes or live timer ticks.
+  /** @param {string} html */
+  const parseStepEl = (html) => {
+    const id = /data-step-id="([^"]+)"/.exec(html)?.[1] || "";
+    const timeMatch = /<span class="time" data-since="([^"]*)">([^<]*)<\/span>/.exec(html);
+    const timeNode = timeMatch ? { textContent: timeMatch[2] } : null;
+    /** @type {any} */
+    const el = {
+      dataset: { stepId: id },
+      outerHTML: html,
+      nextElementSibling: null,
+      querySelector: (/** @type {string} */ sel) => sel === ".time[data-since]" ? timeNode : null,
+      remove() {
+        const idx = el._parent?.children.indexOf(el) ?? -1;
+        if (idx >= 0) el._parent.children.splice(idx, 1);
+      },
+    };
+    return el;
+  };
+  /** @param {any[]} kids */
+  const makeStepsContainer = (kids) => {
+    /** @type {any} */
+    const box = {
+      children: [...kids],
+      classList: { contains: (/** @type {string} */ c) => c === "steps" },
+      get firstElementChild() { return box.children[0] || null; },
+      syncLinks() {
+        for (let i = 0; i < box.children.length; i++) {
+          box.children[i]._parent = box;
+          box.children[i].nextElementSibling = box.children[i + 1] || null;
+        }
+      },
+      insertBefore(/** @type {any} */ node, /** @type {any} */ ref) {
+        const oldIdx = box.children.indexOf(node);
+        if (oldIdx >= 0) box.children.splice(oldIdx, 1);
+        const at = ref ? box.children.indexOf(ref) : -1;
+        if (at >= 0) box.children.splice(at, 0, node);
+        else box.children.push(node);
+        box.syncLinks();
+      },
+      replaceChild(/** @type {any} */ next, /** @type {any} */ prev) {
+        const idx = box.children.indexOf(prev);
+        if (idx >= 0) box.children[idx] = next;
+        box.syncLinks();
+      },
+      querySelectorAll: () => box.children,
+    };
+    box.syncLinks();
+    return box;
+  };
+
+  // Extract patchSteps + seedStepSigs via panel helpers check: verify live spinner element survives sibling completion & timer update.
+  const fnSrc = /function stepSig\([\s\S]*?^  function patch\(/m.exec(js)?.[0];
+  assert.ok(fnSrc, "keyed patchSteps implementation exists in media/panel.js");
+  const { seedStepSigs, patchSteps } = new Function(`${fnSrc.replace(/\n  function patch\($/, "")}\nconst stepSigCache = new WeakMap();\nreturn { seedStepSigs, patchSteps };`)();
+  const s1RunT1 = parseStepEl(`<div class="step running" data-step-id="s1"><span class="time" data-since="100">1s</span></div>`);
+  const s2RunT1 = parseStepEl(`<div class="step running" data-step-id="s2"><span class="time" data-since="100">1s</span></div>`);
+  const mounted = makeStepsContainer([s1RunT1, s2RunT1]);
+  seedStepSigs(mounted);
+
+  const s1RunT2 = parseStepEl(`<div class="step running" data-step-id="s1"><span class="time" data-since="100">2s</span></div>`);
+  const s2Done = parseStepEl(`<div class="step ok" data-step-id="s2"><span>Done</span></div>`);
+  patchSteps(mounted, makeStepsContainer([s1RunT2, s2Done]));
+  assert.equal(mounted.children[0], s1RunT1, "still-running s1 keeps exact same DOM node (spinner never resets to 0deg)");
+  assert.equal(mounted.children[0].querySelector(".time[data-since]").textContent, "2s", "live timer updates in place");
+  assert.equal(mounted.children[1], s2Done, "finished sibling s2 updates cleanly to ok");
+
+  // 3. fresh > 4 during active turn suppresses bulk i: items while preserving d: checkmark animations.
+  const entSrc = /const ENTER_MS = 1000;[\s\S]*?^  function replay\(/m.exec(js)?.[0];
+  assert.ok(entSrc);
+  const { entrances, bornInTranscript } = new Function(`${entSrc.replace(/\n  function replay\($/, "")}\nreturn { entrances, bornInTranscript };`)();
+  const fakeEls = Array.from({ length: 6 }, (_, i) => {
+    const added = new Set();
+    return { dataset: { enter: `i:s${i}` }, classList: { add: (/** @type {string} */ c) => added.add(c) }, style: { setProperty() {} }, added };
+  });
+  const doneAdded = new Set();
+  fakeEls.push({ dataset: { enter: "d:s5" }, classList: { add: (/** @type {string} */ c) => doneAdded.add(c) }, style: { setProperty() {} }, added: doneAdded });
+  entrances({ querySelectorAll: () => fakeEls }, bornInTranscript, false);
+  assert.equal(fakeEls[0].added.has("enter"), false, "bulk fresh>4 i: rows stay quiet");
+  assert.equal(doneAdded.has("enter"), true, "d: checkmark pop/draw still animates even when fresh > 4");
+
+  // 4. CSS polish checks: no blur in fadeIn, FADE_MS <= 450, consolidated single prefers-reduced-motion block, .status.fail.enter, .ask-card entrance.
+  assert.doesNotMatch(css, /@keyframes fadeIn[\s\S]*?filter:\s*blur/, "streaming fadeIn has no blur filter");
+  assert.match(js, /const FADE_MS = 380;/);
+  assert.equal((css.match(/@media \(prefers-reduced-motion: reduce\)/g) || []).length, 1, "single consolidated prefers-reduced-motion block");
+  assert.match(css, /\.status\.fail\.enter\s*\{[^}]*failShake/);
+  assert.match(css, /\.ask-card\s*\{[^}]*animation:\s*rise/);
+  assert.match(css, /\.ask-card\.advancing\s*\{[^}]*animation:\s*fromRight/);
+  assert.doesNotMatch(css, /#transcript > :is\([^)]*\.steps/, "active .steps excluded from content-visibility: auto");
+});
