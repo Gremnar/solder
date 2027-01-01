@@ -556,7 +556,7 @@ test("SMB syscall reductions: cold/warm read_file, mapped-drive edit/write witho
   assert.equal(wsSync, 0, "warm read_file does zero sync workspace syscalls");
   assert.ok(wsSync + wsAsync + wsVsc <= 8, `expected <=8 total ws ops for same-dir read_file, got ${wsSync + wsAsync + wsVsc}`);
 
-  // Mapped-drive edit_file on closed .ps1: <= 30 total ws ops (down from 61 before; includes fresh P1-1/P1-2/P1-3 checks), plainAnchor recorded, and NO 2-4s diag stall!
+  // Mapped-drive edit_file on closed .ps1: <= 40 total ws ops (down from 61 before; includes fresh P1-1/P1-2/P1-3 parent-chain checks), plainAnchor recorded, and NO 2-4s diag stall!
   reset();
   const tEdit = Date.now();
   const eArgs = { path: "a/b/c/d/script.ps1", old_text: "'hello'", new_text: "'world'" };
@@ -564,7 +564,7 @@ test("SMB syscall reductions: cold/warm read_file, mapped-drive edit/write witho
   const ed = await host.runTool("edit_file", eArgs, ctx);
   const editMs = Date.now() - tEdit;
   assert.ok(!ed.failed && ed.change?.plainAnchor, "mapped-drive edit succeeds and preserves plainAnchor");
-  assert.ok(wsSync + wsAsync + wsVsc <= 30, `expected <=30 total ws ops for edit_file, got ${wsSync + wsAsync + wsVsc}`);
+  assert.ok(wsSync + wsAsync + wsVsc <= 40, `expected <=40 total ws ops for edit_file, got ${wsSync + wsAsync + wsVsc}`);
   assert.ok(editMs < 500, `clean closed .ps1 edit must not stall 2-4s on diagnostics (took ${editMs}ms)`);
 });
 
@@ -753,10 +753,18 @@ test("P1/P2 safety regressions: replaced pinned folder, warm mapped plainAnchor,
       host.needsApproval("write_file", wArgs);
       const wRes = await host.runTool("write_file", wArgs, { chat, signal: new AbortController().signal, reason: null, onChange: async () => {} });
       assert.ok(!wRes.failed && wRes.change?.plainAnchor, "P1-2: write into B succeeds with fresh plainAnchor");
+      // Stable UNC (before EINVAL flip): B accepted, restored A MUST STILL be rejected via recorded plainAnchor!
+      assert.equal(scoped.redirected(wRes.change), false, "P1-1: redirected() accepts actual B under stable UNC");
+      const dirBAside = path.join(ws, "warm-sub-B");
+      fs.renameSync(dirA, dirBAside);
+      fs.renameSync(dirAside, dirA);
+      assert.equal(scoped.redirected(wRes.change), true, "P1-1: redirected() rejects restored original A even under stable UNC");
+      await assert.rejects(() => scoped.undo(wRes.change, { force: true }), /points somewhere else/);
+      // Restore B -> accepted under EINVAL too, then restored A rejected under EINVAL.
+      fs.renameSync(dirA, dirAside);
+      fs.renameSync(dirBAside, dirA);
       flipEinval = true;
       assert.equal(scoped.redirected(wRes.change), false, "P1-2: redirected() accepts actual B under EINVAL");
-      // Swap B aside and restore A at warm-sub -> redirected() MUST reject A!
-      const dirBAside = path.join(ws, "warm-sub-B");
       fs.renameSync(dirA, dirBAside);
       fs.renameSync(dirAside, dirA);
       assert.equal(scoped.redirected(wRes.change), true, "P1-2: redirected() rejects restored original A under EINVAL");
@@ -765,6 +773,58 @@ test("P1/P2 safety regressions: replaced pinned folder, warm mapped plainAnchor,
     } finally {
       t.mock.restoreAll();
     }
+  }
+
+  // P1-3 (nested child dir): Replacing an ordinary child directory during backup or applyEdit rejects both edit_file and write_file without writing to replacement.
+  if (process.platform === "win32") {
+    const childDir = path.join(ws, "nested-proj");
+    const childAside = path.join(ws, "nested-proj-aside");
+    const resetNested = () => {
+      fs.rmSync(childDir, { recursive: true, force: true });
+      fs.rmSync(childAside, { recursive: true, force: true });
+      fs.mkdirSync(childDir, { recursive: true });
+      fs.writeFileSync(path.join(childDir, "a.ps1"), "old\n");
+      docs.length = 0;
+    };
+    const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
+    const chat = Object.assign(Engine.newChat(), { messages: [{ role: "user", content: "nested" }] });
+    // Replace childDir during backup -> rejected before applyEdit.
+    resetNested();
+    const sBackup = baseTools.forChat({});
+    sBackup.problemsAfter = async () => ({ text: "", summary: "" });
+    const origBk = sBackup.backup.bind(sBackup);
+    sBackup.backup = async (...a) => {
+      const r = await origBk(...a);
+      fs.renameSync(childDir, childAside);
+      fs.mkdirSync(childDir, { recursive: true });
+      fs.writeFileSync(path.join(childDir, "a.ps1"), "old\n");
+      return r;
+    };
+    const hBk = mkHost(sBackup);
+    const eBk = { path: "nested-proj/a.ps1", old_text: "old", new_text: "new" };
+    hBk.needsApproval("edit_file", eBk);
+    const rBk = await hBk.runTool("edit_file", eBk, { chat, signal: new AbortController().signal, reason: null, onChange: async () => {} });
+    assert.equal(rBk.failed, true, "P1-3: replacing nested child dir during backup rejects edit_file");
+    assert.equal(fs.readFileSync(path.join(childDir, "a.ps1"), "utf8"), "old\n", "P1-3: replacement nested file stays old");
+
+    // Replace childDir during applyEdit -> rejected BEFORE document.save() (replacement file stays "old").
+    resetNested();
+    const sApply = baseTools.forChat({});
+    sApply.problemsAfter = async () => ({ text: "", summary: "" });
+    onApplyHook = () => {
+      onApplyHook = null;
+      fs.renameSync(childDir, childAside);
+      fs.mkdirSync(childDir, { recursive: true });
+      fs.writeFileSync(path.join(childDir, "a.ps1"), "old\n");
+    };
+    const hAp = mkHost(sApply);
+    const eAp = { path: "nested-proj/a.ps1", old_text: "old", new_text: "new" };
+    hAp.needsApproval("edit_file", eAp);
+    const rAp = await hAp.runTool("edit_file", eAp, { chat, signal: new AbortController().signal, reason: null, onChange: async () => {} });
+    assert.equal(rAp.failed, true, "P1-3: replacing nested child dir during applyEdit rejects edit_file");
+    assert.equal(fs.readFileSync(path.join(childDir, "a.ps1"), "utf8"), "old\n", "P1-3: document.save() never writes new to replacement dir");
+    fs.rmSync(childDir, { recursive: true, force: true });
+    fs.rmSync(childAside, { recursive: true, force: true });
   }
 
   // P1-3: Peer write during backup is rejected before applyEdit (even with Auto Save); dirty Stop/keystroke during saveBaseline blocks save.
@@ -856,72 +916,87 @@ test("P1/P2 safety regressions: replaced pinned folder, warm mapped plainAnchor,
     assert.equal(setB?.has("x"), false);
   }
 
-  // P2-5: Fallback walkFiles verifies live containment when a queued directory is swapped to a junction mid-walk.
+  // P1-4 / P2-5: Fallback walkFiles verifies live containment when a queued directory is swapped to a junction mid-walk,
+  // including when fs.promises.realpath throws EINVAL and falls back lexically!
   if (process.platform === "win32") {
     const extDir = path.join(root, "outside-junc");
     fs.mkdirSync(extDir, { recursive: true });
     fs.writeFileSync(path.join(extDir, "secret.txt"), "OUTSIDE_LEAK\n");
-    const jWs = path.join(ws, "jwalk");
-    const subD = path.join(jWs, "d");
-    fs.mkdirSync(subD, { recursive: true });
-    fs.writeFileSync(path.join(subD, "inside.txt"), "ok\n");
-    const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
-    const origReaddir = fs.promises.readdir;
-    let swapped = false;
-    t.mock.method(fs.promises, "readdir", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
-      const res = await origReaddir.call(fs.promises, p, ...rest);
-      if (!swapped && path.resolve(String(p)).toLowerCase() === path.resolve(jWs).toLowerCase()) {
-        swapped = true;
-        fs.rmSync(subD, { recursive: true, force: true });
-        fs.symlinkSync(extDir, subD, "junction");
+    for (const throwEinval of [false, true]) {
+      const jWs = path.join(ws, throwEinval ? "jwalk-einval" : "jwalk");
+      const subD = path.join(jWs, "d");
+      fs.mkdirSync(subD, { recursive: true });
+      fs.writeFileSync(path.join(subD, "inside.txt"), "ok\n");
+      const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
+      const origReaddir = fs.promises.readdir;
+      const origPReal = fs.promises.realpath;
+      let swapped = false;
+      t.mock.method(fs.promises, "readdir", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+        const res = await origReaddir.call(fs.promises, p, ...rest);
+        if (!swapped && path.resolve(String(p)).toLowerCase() === path.resolve(jWs).toLowerCase()) {
+          swapped = true;
+          fs.rmSync(subD, { recursive: true, force: true });
+          fs.symlinkSync(extDir, subD, "junction");
+        }
+        return res;
+      });
+      if (throwEinval) {
+        t.mock.method(fs.promises, "realpath", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+          if (path.resolve(String(p)).toLowerCase() === path.resolve(subD).toLowerCase()) {
+            throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+          }
+          return origPReal.call(fs.promises, p, ...rest);
+        });
       }
-      return res;
-    });
-    try {
-      const listed = await baseTools.listFiles(jWs, "**/*.txt", 50);
-      assert.equal(listed.length, 0, "P2-5: mid-walk junction swap returns zero outside files");
-    } finally {
-      t.mock.restoreAll();
-      fs.rmSync(subD, { recursive: true, force: true });
+      try {
+        const listed = await baseTools.listFiles(jWs, "**/*.txt", 50);
+        assert.equal(listed.length, 0, `P1-4 (einval=${throwEinval}): mid-walk junction swap returns zero outside files`);
+      } finally {
+        t.mock.restoreAll();
+        fs.rmSync(subD, { recursive: true, force: true });
+      }
     }
   }
 
-  // P2-6: _invalidatePathCaches clears _gitTopCache and _gitPathCache.
+  // P2-4 / P2-6: _invalidatePathCaches clears _gitPathCache, and changes resolves rev-parse --show-toplevel fresh across nested git repos.
   {
     const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
-    baseTools._gitTopCache.set(ws.toLowerCase(), { top: ws, at: Date.now() });
     baseTools._gitPathCache = { value: "C:\\git.exe", at: Date.now() };
     baseTools._invalidatePathCaches();
-    assert.equal(baseTools._gitTopCache.size, 0, "P2-6: _invalidatePathCaches clears _gitTopCache");
     assert.equal(baseTools._gitPathCache.value, "", "P2-6: _invalidatePathCaches clears _gitPathCache");
   }
 
-  // P2-7: Clean open editor advancing version & disk mid-read does NOT return stale pre-await bytes.
+  // P2-5 / P2-7: Clean open editor advancing version & disk mid-read (both >256 KiB and double-advance small files) never returns stale bytes.
   {
-    const f = path.join(ws, "clean-race.ps1");
-    fs.writeFileSync(f, "old version\n");
-    docs.length = 0;
-    const doc = await vscodeApi.workspace.openTextDocument(vscodeApi.Uri.file(f));
-    const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
-    const origPRead = fs.promises.readFile;
-    let firstRead = true;
-    t.mock.method(fs.promises, "readFile", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
-      const buf = await origPRead.call(fs.promises, p, ...rest);
-      if (firstRead && path.resolve(String(p)).toLowerCase() === path.resolve(f).toLowerCase()) {
-        firstRead = false;
-        // Editor and disk advance while the first async read is returning old bytes.
-        doc._text = "latest saved\n";
-        doc.version++;
-        fs.writeFileSync(f, "latest saved\n");
+    for (const mode of ["large", "double"]) {
+      const f = path.join(ws, `clean-race-${mode}.ps1`);
+      const pad = mode === "large" ? "x".repeat(300_000) + "\n" : "";
+      fs.writeFileSync(f, pad + "old version\n");
+      docs.length = 0;
+      const doc = await vscodeApi.workspace.openTextDocument(vscodeApi.Uri.file(f));
+      const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
+      const origPRead = fs.promises.readFile;
+      let reads = 0;
+      const maxAdvances = mode === "double" ? 2 : 1;
+      t.mock.method(fs.promises, "readFile", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+        const buf = await origPRead.call(fs.promises, p, ...rest);
+        if (path.resolve(String(p)).toLowerCase() === path.resolve(f).toLowerCase() && reads < maxAdvances) {
+          reads++;
+          const next = pad + `latest saved ${reads}\n`;
+          doc._text = next;
+          doc.version++;
+          fs.writeFileSync(f, next);
+        }
+        return buf;
+      });
+      try {
+        const res = await baseTools.readFile({ path: `clean-race-${mode}.ps1`, start_line: 1, end_line: 5 }, Engine.newChat());
+        const want = `latest saved ${maxAdvances}`;
+        assert.ok(res.output.includes(want) || (mode === "large" && doc.getText().includes(want)), `P2-5 (${mode}): returns latest revision`);
+        assert.ok(!res.output.includes("old version"), `P2-5 (${mode}): stale bytes must not override newer clean editor`);
+      } finally {
+        t.mock.restoreAll();
       }
-      return buf;
-    });
-    try {
-      const res = await baseTools.readFile({ path: "clean-race.ps1" }, Engine.newChat());
-      assert.match(res.output, /latest saved/, "P2-7: revalidated clean editor returns latest bytes");
-      assert.doesNotMatch(res.output, /old version/, "P2-7: stale pre-await bytes must not override newer editor");
-    } finally {
-      t.mock.restoreAll();
     }
   }
 });

@@ -1095,6 +1095,9 @@ class SolderPanel {
             }),
             runTool: (/** @type {string} */ n, /** @type {any} */ a, /** @type {any} */ c) => subTools.run(n, a, c),
             settleEdits: (/** @type {string} */ group) => subTools.settleEdits(group),
+            commitRules: (/** @type {any} */ c, /** @type {any} */ result, /** @type {{delivered?: boolean} | undefined} */ options = undefined) => {
+              subTools.commitPendingRules?.(c, result, options);
+            },
             needsApproval: () => null,
             save: async () => {},
             imageUrl: () => "",
@@ -1409,16 +1412,18 @@ class SolderPanel {
 
   host(/** @type {any} */ run = null) {
     const tools = run?.tools || this.tools;
-    /** @type {{homes:Map<string,string>, plain:Set<string>, current:boolean, files:Map<any,any>, promises:Map<any, Promise<any>>, plainInside:Map<any, {full:string, leafSize?:number}>, rules:Map<string, Promise<boolean>>}|undefined} */
+    /** @type {{homes:Map<string,string>, plain:Set<string>, current:boolean, files:Map<any,any>, promises:Map<any, Promise<any>>, plainInside:Map<any, {full:string, leafSize?:number}>, approvalPromises:Map<any, Promise<string|null>>, lexInside:Set<any>, rules:Map<string, Promise<boolean>>}|undefined} */
     let reads;
     /** Single-dispatch resolved-path cache from needsApproval -> synchronous lockPaths/approvalStamp only (never reused across async waits). @type {WeakMap<object, {name:string, file:any}>} */
     const dispatchResolved = new WeakMap();
     /** Per-call resolved file metadata for `readUpperBound` across the lifetime of an async `_batch`. @type {WeakMap<object, {full:string, leafSize?:number}>} */
     const readMeta = new WeakMap();
+    /** Per-call batch preflight state so async per-call approval/read continues after synchronous `launch(start)` returns. @type {WeakMap<object, any>} */
+    const argReads = new WeakMap();
     return {
-      // Resolve pinned folders and candidate read_file targets asynchronously off the host thread without
-      // stalling all siblings behind a single slow realpath: plain inside workspace files unblock as soon as
-      // lstat confirms no symlinks, while full resolveAsync continues concurrently for readFile.
+      // Resolve pinned folders asynchronously, then launch candidate read_file resolutions concurrently without
+      // a leaf lstat/realpath group barrier: only lexically outside candidates block preflight, while workspace
+      // candidates settle their own lstat/realpath independently so fast siblings complete immediately.
       prepareReads: async (/** @type {any[]} */ candidates = [], /** @type {AbortSignal|undefined} */ signal = undefined) => {
         const homes = new Map();
         const asyncWalks = new Map();
@@ -1429,32 +1434,60 @@ class SolderPanel {
         const promises = new Map();
         /** @type {Map<any, {full:string, leafSize?:number}>} */
         const plainInside = new Map();
+        /** @type {Map<any, Promise<string | null>>} */
+        const approvalPromises = new Map();
+        /** @type {Set<any>} */
+        const lexInside = new Set();
+        const roots = tools.roots ? tools.roots() : [];
+        const base = tools.base ? (tools.base() || process.cwd()) : process.cwd();
+        const batchReads = { homes, plain: new Set(), current, files, promises, plainInside, approvalPromises, lexInside, rules: new Map() };
         if (current && Array.isArray(candidates) && candidates.length && tools.resolveAsync) {
-          const readies = candidates.map((args) => {
-            if (!args || typeof args !== "object" || !args.path) return Promise.resolve();
-            /** @type {() => void} */
-            let markReady = () => {};
-            const ready = new Promise((resolve) => { markReady = () => resolve(undefined); });
+          for (const args of candidates) {
+            if (!args || typeof args !== "object" || !args.path) continue;
+            argReads.set(args, batchReads);
+            const raw = String(args.path ?? "").trim().replace(/^["']|["']$/g, "");
+            if (raw && !/^solder:(?:help|docs|reference)$/i.test(raw)) {
+              const full = path.resolve(base, raw);
+              const fullLow = full.toLowerCase();
+              if (!/^\\\\/.test(full) && roots.some((/** @type {string} */ r) => {
+                const rl = path.resolve(r).toLowerCase();
+                return fullLow === rl || fullLow.startsWith(rl.endsWith(path.sep) ? rl : rl + path.sep);
+              })) {
+                lexInside.add(args);
+              }
+            }
+            /** @type {(reason: string | null) => void} */
+            let resolveApproval = () => {};
+            let settledApproval = false;
+            const finishApproval = (/** @type {string | null} */ reason) => {
+              if (settledApproval) return;
+              settledApproval = true;
+              resolveApproval(reason);
+            };
+            const approvalP = new Promise((resolve) => { resolveApproval = resolve; });
+            approvalPromises.set(args, approvalP);
             const p = tools.resolveAsync(args.path, homes, asyncWalks, signal, (/** @type {{full:string, leafSize?:number}} */ info) => {
               plainInside.set(args, info);
               readMeta.set(args, info);
-              markReady();
+              finishApproval(null);
             }).then((/** @type {any} */ file) => {
               files.set(args, file);
               if (file) readMeta.set(args, file);
-              markReady();
+              finishApproval(file ? tools.needsApproval("read_file", args, false, file) : null);
               return file;
             }, () => {
-              markReady();
+              finishApproval(null);
               return undefined;
             });
             promises.set(args, p);
-            return ready;
-          });
-          await Promise.all(readies);
+          }
+          const outsideChecks = candidates
+            .filter((args) => args && typeof args === "object" && args.path && !lexInside.has(args))
+            .map((args) => approvalPromises.get(args));
+          if (outsideChecks.length) await Promise.all(outsideChecks);
         }
         return (/** @type {() => Promise<any>} */ start) => {
-          reads = { homes, plain: new Set(), current, files, promises, plainInside, rules: new Map() };
+          reads = batchReads;
           try { return start(); } finally { reads = undefined; }
         };
       },
@@ -1569,7 +1602,8 @@ class SolderPanel {
         const locks = tools.lockPaths(name, args, preResolved);
         const needsStamp = ctx.stamp !== undefined || !!ctx.reason || name === "move_item" || name === "remove_item";
         const stamp = ctx.stamp !== undefined ? ctx.stamp : (needsStamp ? tools.approvalStamp(name, args, preResolved) : undefined);
-        const readHomes = name === "read_file" ? reads?.homes ?? new Map() : undefined;
+        const activeReads = reads || (name === "read_file" && args && typeof args === "object" ? argReads.get(args) : undefined);
+        const readHomes = name === "read_file" ? activeReads?.homes ?? new Map() : undefined;
         /** @type {any} */
         let resolvedEdit;
         /** @type {any} */
@@ -1577,7 +1611,7 @@ class SolderPanel {
         const guard = (recheck = false) => {
           if (ctx.signal?.aborted) return { failed: true, output: TEXTS.notRunStopped, summary: "Stopped" };
           // Always recheck pinned folders after any wait (lock, setImmediate, rules, backup, applyEdit).
-          if (tools.location && !(lookup && reads && !recheck ? reads.current : tools.location.current(readHomes))) {
+          if (tools.location && !(lookup && activeReads && !recheck ? activeReads.current : tools.location.current(readHomes))) {
             return { failed: true, output: TEXTS.targetChanged, summary: "Workspace changed" };
           }
           // Check before admission and again after edit preflight yields, never partway through a save.
@@ -1609,17 +1643,17 @@ class SolderPanel {
         };
         const res = await this.pathLock.withPaths(locks, async () => {
           // Let input queued during preflight run before a fresh locked check.
-          const yielded = locks.length > 0 || (lookup && !reads);
+          const yielded = locks.length > 0 || (lookup && !activeReads);
           if (yielded) await new Promise(resolve => setImmediate(resolve));
           const denied = guard(false);
           if (denied) return denied;
-          if (name !== "read_file" || !reads) {
+          if (name !== "read_file" || !activeReads) {
             const syncResolved = resolvedEdit ?? (!yielded && name === "symbols" ? preResolved : undefined);
             activeCtx = { ...ctx, guard: () => guard(true), resolved: syncResolved, ...(name === "read_file" && !yielded && preResolved ? { readFile: preResolved } : {}), readHomes };
             return tools.run(name, args, activeCtx);
           }
           // Run parallel reads freely without blocking on earlier reads; Engine._batch claims subfolder rules in request order.
-          return tools.run(name, args, { ...ctx, readHomes, readFile: reads.files.get(args), readFilePromise: reads.promises.get(args), rules: reads.rules, deferRules: true });
+          return tools.run(name, args, { ...ctx, readHomes, readFile: activeReads.files.get(args), readFilePromise: activeReads.promises.get(args), rules: activeReads.rules, deferRules: true });
         }, ctx.signal)
           .catch((error) => {
             if (ctx.signal?.aborted && error === ctx.signal.reason) return guard();
@@ -1665,14 +1699,15 @@ class SolderPanel {
       },
       settleEdits: (/** @type {string} */ group) => tools.settleEdits(group),
       needsApproval: (/** @type {string} */ name, /** @type {any} */ args) => {
-        if (reads && name === "read_file") {
-          if (!reads.current) return null;
-          const file = reads.files.get(args);
+        const activeReads = reads || (name === "read_file" && args && typeof args === "object" ? argReads.get(args) : undefined);
+        if (activeReads && name === "read_file") {
+          if (!activeReads.current) return null;
+          const file = activeReads.files.get(args);
           if (file) return tools.needsApproval(name, args, false, file);
-          if (reads.plainInside.has(args)) return null;
+          if (activeReads.plainInside.has(args) || activeReads.lexInside.has(args)) return null;
           let resolved;
-          try { resolved = tools.resolve(args.path, reads.homes, reads.plain); } catch { return null; }
-          if (resolved.inside) reads.files.set(args, resolved);
+          try { resolved = tools.resolve(args.path, activeReads.homes, activeReads.plain); } catch { return null; }
+          if (resolved.inside) activeReads.files.set(args, resolved);
           readMeta.set(args, resolved);
           return tools.needsApproval(name, args, false, resolved);
         }
@@ -1685,6 +1720,18 @@ class SolderPanel {
           return reason;
         }
         return tools.needsApproval(name, args);
+      },
+      needsApprovalAsync: (/** @type {string} */ name, /** @type {any} */ args) => {
+        if (name !== "read_file" || !args || typeof args !== "object") return undefined;
+        const activeReads = reads || argReads.get(args);
+        if (!activeReads) return undefined;
+        if (!activeReads.current) return Promise.resolve(null);
+        const file = activeReads.files.get(args);
+        if (file) return Promise.resolve(tools.needsApproval(name, args, false, file));
+        if (activeReads.plainInside.has(args)) return Promise.resolve(null);
+        const pending = activeReads.approvalPromises.get(args);
+        if (pending) return pending;
+        return undefined;
       },
       save: (/** @type {any} */ chat) => run?.note ? run.note.save(chat) : this.store.save(chat),
       get inspectChanges() { return run?.visual?.inspectChanges.bind(run.visual); },

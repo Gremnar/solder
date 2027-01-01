@@ -290,6 +290,9 @@ function createSubagentTools(baseTools, opts) {
   return {
     needsApproval: () => null,
     settleEdits: (/** @type {string} */ group) => baseTools.settleEdits ? baseTools.settleEdits(group) : [],
+    commitPendingRules: (/** @type {any} */ chat, /** @type {any} */ result, /** @type {{delivered?: boolean} | undefined} */ options = undefined) => {
+      baseTools.commitPendingRules?.(chat, result, options);
+    },
     shown: (/** @type {string} */ full) => baseTools.shown ? baseTools.shown(full) : path.basename(full),
     async run(/** @type {string} */ name, /** @type {any} */ args, /** @type {any} */ ctx) {
       if (name === "delegate") return deny(SUBAGENT.noRecursion, "Blocked: nested subagent");

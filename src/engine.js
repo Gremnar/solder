@@ -164,11 +164,13 @@ function estimate(text) {
  *   changePaths?(paths: string[]): string[],
  *   resolveScope?(paths: string[]): string[] | {error: string},
  *   approvalStamp?(name: string, args: any): string,
- *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: string, waitedApproval?: boolean, mayStart?: () => boolean, exactScope?: import("./coordination.js").Scope & {model:string}, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
+ *   runTool(name: string, args: any, ctx: {chat: Chat, signal: AbortSignal, callId: string, reason?: string | null, stamp?: string, waitedApproval?: boolean, deferRules?: boolean, mayStart?: () => boolean, exactScope?: import("./coordination.js").Scope & {model:string}, onChange?: (change: any, snapshot?: {before:string, after:string}) => Promise<void>, edit?: {group: string, more: boolean}}): Promise<ToolResult>,
  *   settleEdits?(group: string): Promise<{path: string, text: string, summary: string}[]>,
  *   needsApproval(name: string, args: any): string | null,
+ *   needsApprovalAsync?(name: string, args: any): Promise<string | null> | undefined,
  *   prepareReads?(candidates?: any[], signal?: AbortSignal): Promise<(start: () => Promise<ToolResult>) => Promise<ToolResult>>,
- *   commitRules?(chat: Chat, result: ToolResult): void,
+ *   readUpperBound?(name: string, args: any, maxStepChars: number): number | undefined,
+ *   commitRules?(chat: Chat, result: ToolResult, options?: {delivered?: boolean}): void,
  *   brain?: any,
  *   save(chat: Chat): Promise<void>,
  *   inspectChanges?(changes: any[], signal: AbortSignal): Promise<{content: string, image: any} | null>,
@@ -1101,11 +1103,26 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const maxStepChars = resultCap + 256;
     /** @type {Map<number, number>} */
     const resolvedChars = new Map();
+    /** Enforced per-call output budget whenever an earlier unresolved call's preflight upper bound (< maxStepChars)
+     * was relied on to emit a live checkmark for a later sibling, so mid-flight file growth never flips ✓ to "Not run".
+     * @type {Map<number, number>} */
+    const committedCaps = new Map();
     /** @type {Map<number, {id: string, name: string, result: ToolResult}>} */
     const heldDone = new Map();
+    /** Cap a tool output to `resultCap` and any committed budget enforced for earlier live checkmarks.
+     * @param {number} idx @param {string} rawOutput */
+    const fitOutput = (idx, rawOutput) => {
+      const budget = committedCaps.get(idx);
+      if (budget !== undefined && rawOutput.length > budget) {
+        return capped(rawOutput, Math.max(0, Math.min(resultCap, budget - 256)));
+      }
+      return capped(rawOutput, resultCap);
+    };
     /** Mathematically safe upper bound for an unresolved earlier sibling using known leaf file size when available,
      * falling back to full `maxStepChars` so genuine batch overflow never emits premature green checkmarks. @param {number} j */
     const unknownEstimate = (j) => {
+      const committed = committedCaps.get(j);
+      if (committed !== undefined) return committed;
       const callName = calls[j].function.name;
       const ignoredLen = parsedAll[j].ignored?.length ? 2 + TEXTS.ignored(callName, parsedAll[j].ignored).length : 0;
       if (callName === "read_file" && this.host.readUpperBound) {
@@ -1116,18 +1133,35 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       }
       return maxStepChars;
     };
-    /** Whether a resolved parallel read is expected to fit under `batchLimit` given still-pending earlier calls. @param {number} at */
+    /** Whether a resolved parallel read is guaranteed to fit under `batchLimit` given still-pending earlier calls.
+     * When returning true using any unresolved `< maxStepChars` preflight bound, locks that bound in `committedCaps`
+     * so mid-flight growth of earlier files can never invalidate already-emitted live checkmarks. @param {number} at */
     const canFit = (at) => {
       if (at <= currentIndex) return true;
       const callName = calls[at].function.name;
       if (callName === "delegate" || !isReadOnlyCall(callName, parsedAll[at].args)) return true;
       let worst = batchChars;
+      /** @type {[number, number][]} */
+      const usedBounds = [];
       for (let j = currentIndex; j < at; j++) {
         const known = resolvedChars.get(j);
-        worst += known !== undefined ? known : unknownEstimate(j);
+        if (known !== undefined) {
+          worst += known;
+        } else {
+          const est = unknownEstimate(j);
+          worst += est;
+          if (est < maxStepChars) usedBounds.push([j, est]);
+        }
         if (worst >= batchLimit) return false;
       }
-      return worst < batchLimit;
+      if (worst < batchLimit) {
+        for (const [j, est] of usedBounds) {
+          const prev = committedCaps.get(j);
+          if (prev === undefined || est < prev) committedCaps.set(j, est);
+        }
+        return true;
+      }
+      return false;
     };
     const promoteHeld = () => {
       if (!heldDone.size) return;
@@ -1135,7 +1169,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         if (idx <= currentIndex) { heldDone.delete(idx); continue; }
         if (!canFit(idx)) continue;
         heldDone.delete(idx);
-        const rawOut = String(item.result.output || "");
+        const rawOut = fitOutput(idx, String(item.result.output || ""));
         const liveOut = item.name === "delegate" ? "" : item.result.keep ? rawOut + "\n\n" + item.result.keep : rawOut;
         this.emit({ type: "step-done", chat: chat.id, id: item.id, name: item.name, ms: item.result.ms,
           failed: !!item.result.failed, summary: item.result.summary, hasOutput: !!liveOut,
@@ -1143,11 +1177,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       }
     };
     const settledAt = (/** @type {number} */ at) => (/** @type {ToolResult} */ res) => {
-      resolvedChars.set(at, capped(res.output, resultCap).length);
+      const fitted = fitOutput(at, String(res.output || ""));
+      resolvedChars.set(at, fitted.length);
       const fit = canFit(at);
       if (!fit) heldDone.set(at, { id: calls[at].id, name: calls[at].function.name, result: res });
-      return { fit, after: promoteHeld };
+      return { fit, output: fitted, after: promoteHeld };
     };
+    const canDeferRules = calls.length > 1 && typeof this.host.commitRules === "function";
     const isEditDelegate = (/** @type {number} */ at) => calls[at].function.name === "delegate" && delegateMode(parsedAll[at].args) === "edit";
     const proposing = calls.some((c) => c.function.name === "delegate");
     const coordinated = proposing && chat.messages[taskStart(chat)]?.meta?.coordinated;
@@ -1278,7 +1314,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         prints.add(print);
         // together just checked this read, synchronously. Admission still
         // rechecks the path, including after any approval wait.
-        const work = this._runOne(chat, calls[at].id, calls[at].function.name, parsedAll[at].args, labelOf(calls[at].function.name, parsedAll[at].args), signal, undefined, checkpoint(at), assignment(at), null, settledAt(at), calls.length > 1);
+        const work = this._runOne(chat, calls[at].id, calls[at].function.name, parsedAll[at].args, labelOf(calls[at].function.name, parsedAll[at].args), signal, undefined, checkpoint(at), assignment(at), null, settledAt(at), canDeferRules, true);
         work.catch(() => {}); // awaited in its turn; never an unhandled rejection if that turn doesn't come
         ahead.set(at, work);
         running++;
@@ -1308,7 +1344,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           // A launched worker owns a real result even if Stop, policy or the budget changed.
           seen.add(fingerprint(name, parsed.args));
           if (!skip && together(index)) startAhead(index);
-          result = await /** @type {Promise<ToolResult>} */ (ahead.get(index));
+          const pre = await /** @type {Promise<any>} */ (ahead.get(index));
+          result = pre?._deferToTurn ? { output: skip || TEXTS.notRun, summary: "Not run: " + label, failed: true } : pre;
         } else if (skip) {
           result = { output: skip, summary: "Not run: " + label, failed: true };
         } else if (!within[index]) {
@@ -1400,7 +1437,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         } else if (name !== "delegate" && isReadOnlyCall(name, parsed.args) && batchChars >= batchLimit) {
           // One started beside the others before the limit was reached: its output isn't sent, so never mark a
           // self-read AGENTS.md as delivered; only ancestor rules attached via `keep` survive on the "Not run" message.
-          const aheadRes = ahead.has(index) ? await ahead.get(index) : null;
+          const rawAhead = ahead.has(index) ? await ahead.get(index) : null;
+          const aheadRes = /** @type {any} */ (rawAhead)?._deferToTurn ? null : rawAhead;
           if (aheadRes) this.host.commitRules?.(chat, aheadRes, { delivered: false });
           const kept = aheadRes?.keep;
           result = { output: TEXTS.notRunFull, summary: "Not run: " + label, failed: true, ...(kept ? { keep: kept } : {}) };
@@ -1446,7 +1484,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           if (name === "delegate") attemptedWorker = true;
           const start = () => {
             const readReason = !started && name === "read_file" ? this.host.needsApproval(name, parsed.args) : undefined;
-            const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index), readReason, settledAt(index), calls.length > 1);
+            const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index), readReason, settledAt(index), canDeferRules, false);
             ahead.set(index, work);
             work.catch(() => {});
             if (started || (readReason !== undefined ? !readReason : together(index))) startAhead(index);
@@ -1467,6 +1505,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             else if (this.steers.length) result = { output: TEXTS.notRunSteered, summary: "Not run: " + label, failed: true };
             else result = await launch(start);
           } else result = await start();
+          // Look-ahead sibling discovered async that it needs approval: run it now in its proper request order.
+          if (/** @type {any} */ (result)?._deferToTurn) {
+            const realWork = this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index), undefined, settledAt(index), canDeferRules, false);
+            ahead.set(index, realWork);
+            realWork.catch(() => {});
+            result = await realWork;
+          }
           if (/** @type {any} */ (result).declined && !signal.aborted) {
             // A no from you stops everything after it, a read you declined as much as a change.
             skip = TEXTS.notRun;
@@ -1499,7 +1544,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           prior.add(parsed.args.resume || "");
           this.previousScouts.set(task, prior);
         }
-        let output = capped(result.output, resultCap);
+        let output = fitOutput(index, result.output);
         // Keep the full 24k excerpt for a single run call, but enforce batchLimit across multiple run calls in one reply
         // while preserving exit status and never telling the model to re-run an already executed command.
         if (name === "run" && result.invocation && runExecuted > 1 && batchChars + output.length > batchLimit) {
@@ -1530,6 +1575,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         chat.messages.push(message);
         added.push(message);
         resolvedChars.delete(index);
+        committedCaps.delete(index);
         heldDone.delete(index);
         currentIndex = index + 1;
         promoteHeld();
@@ -2082,9 +2128,20 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     /** @type {(change: any, snapshot?: {before:string, after:string}) => Promise<void>} */ onChange,
     /** @type {(import("./coordination.js").Scope & {model:string}) | undefined} */ exactScope = undefined,
     /** @type {string | null | undefined} */ readReason = undefined,
-    /** @type {((result: ToolResult) => {fit: boolean, after?: () => void}) | undefined} */ onSettled = undefined,
-    /** @type {boolean} */ deferRules = false) {
-    const reason = name === "read_file" && readReason !== undefined ? readReason : this.host.needsApproval(name, args);
+    /** @type {((result: ToolResult) => {fit: boolean, output?: string, after?: () => void}) | undefined} */ onSettled = undefined,
+    /** @type {boolean} */ deferRules = false,
+    /** @type {boolean} */ lookAhead = false) {
+    let reason;
+    const asyncApproval = name === "read_file" && !readReason ? this.host.needsApprovalAsync?.(name, args) : undefined;
+    if (asyncApproval) {
+      const checked = await untilStopped(asyncApproval, signal);
+      if (checked === STOPPED || signal.aborted) return { output: TEXTS.stoppedRunning, summary: label + " · stopped", failed: true };
+      reason = checked;
+      // Never pop an out-of-order approval card from a look-ahead sibling; defer to its proper request turn.
+      if (reason && lookAhead) return /** @type {any} */ ({ _deferToTurn: true, output: "", summary: "" });
+    } else {
+      reason = name === "read_file" && readReason !== undefined ? readReason : this.host.needsApproval(name, args);
+    }
     const stamp = reason || name === "move_item" || name === "remove_item" ? this.host.approvalStamp?.(name, args) : undefined;
     let note = "";
     if (reason) {
@@ -2114,7 +2171,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     let result;
     try {
       const work = this.host.runTool(name, args, { chat, signal, callId: id, edit, reason, stamp, waitedApproval: !!reason, onChange, exactScope,
-        ...(deferRules && isReadOnlyCall(name, args) ? { deferRules: true } : {}),
+        ...(deferRules && typeof this.host.commitRules === "function" && isReadOnlyCall(name, args) ? { deferRules: true } : {}),
         mayStart: () => !this.steers.length });
       // Stop ends the wait for a read-only call at once; mutating calls (including edit subagents) finish unwinding so Undo keeps every backup.
       result = name !== "delegate" && isReadOnlyCall(name, args) ? await untilStopped(work, signal) : await work;
@@ -2132,7 +2189,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         summary: result.summary + " · with your note" };
     }
     const settled = onSettled?.(result);
-    const rawOut = String(result.output || "");
+    const rawOut = settled?.output ?? String(result.output || "");
     if (settled && !settled.fit) {
       this.emit({ type: "ran", chat: chat.id, id, name, ms: result.ms, failed: !!result.failed, chars: rawOut.length, uncertain: true });
     } else {

@@ -879,4 +879,128 @@ test("P2-1/P2-2/P3-3 regressions: genuine 30k overflow holds #5..#8, overflowed 
       t.mock.restoreAll();
     }
   }
+
+  // 4. P3-1: Stalling call #1's leaf fs.promises.lstat does not block calls #2..#8 from completing live.
+  {
+    const { panel, chat, tools } = makeHarness(root);
+    const childTools = tools.forChat(chat);
+    panel.toolsFor = () => childTools;
+    const lstatGate = gate();
+    const origPLstat = fs.promises.lstat;
+    t.mock.method(fs.promises, "lstat", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+      if (String(p).endsWith("s1.ps1")) await lstatGate.promise;
+      return origPLstat.call(fs.promises, p, ...rest);
+    });
+    try {
+      let turn = 0;
+      panel.replyFor = async () => ++turn === 1 ? {
+        content: "",
+        calls: Array.from({ length: 8 }, (_, i) => ({ id: `ls${i + 1}`, name: "read_file", arguments: JSON.stringify({ path: `sub/s${i + 1}.ps1` }) })),
+        finishReason: "tool_calls", usage: { prompt_tokens: 50, completion_tokens: 20 }, ms: 5,
+      } : { content: "Done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 80, completion_tokens: 5 }, ms: 5 };
+      const run = panel.beginRun(chat, { tools: childTools });
+      const exec = panel.executeRun(run, () => run.engine.ask(chat, "Leaf lstat non-blocking"));
+      const mid = await until(() => {
+        const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+        return steps.length === 8 && steps[0].pending && steps.slice(1).every((/** @type {any} */ s) => !s.pending && !s.failed) ? steps : null;
+      });
+      assert.ok(mid, "P3-1: calls #2..#8 finish live while call #1 leaf lstat is stalled");
+      lstatGate.resolve();
+      await exec;
+      assert.equal(chat.messages.filter((m) => m.role === "tool").length, 8);
+    } finally {
+      t.mock.restoreAll();
+    }
+  }
+
+  // 5. P2-1/P2-2/P2-3: Delegated multi-read delivers folder rules, readUpperBound does 0 sync stats with open tabs,
+  //    and growing gated files #1..#3 mid-flight enforces their reserved budget so #5..#8 never flip from ✓ to Not run.
+  {
+    const { createSubagentTools } = require("../src/subagents.js");
+    // P2-1: Delegated 2-call read_file delivers folder rule both with and without host.commitRules.
+    for (const withCommit of [true, false]) {
+      const { chat, tools } = makeHarness(root);
+      const child = tools.forChat(chat);
+      const subTools = createSubagentTools(child, { mode: "read" });
+      const host = {
+        systemPrompt: async () => "sys",
+        runTool: (/** @type {string} */ n, /** @type {any} */ a, /** @type {any} */ c) => subTools.run(n, a, c),
+        settleEdits: (/** @type {string} */ g) => subTools.settleEdits(g),
+        ...(withCommit ? { commitRules: (/** @type {any} */ c, /** @type {any} */ r, /** @type {any} */ o) => subTools.commitPendingRules(c, r, o) } : {}),
+        needsApproval: () => null, save: async () => {}, imageUrl: () => "",
+      };
+      let turn = 0;
+      const eng = new Engine({
+        client: { reply: async () => ({ content: turn ? "done" : "", calls: turn++ ? [] : [
+          { id: "d1", name: "read_file", arguments: JSON.stringify({ path: "sub/s1.ps1" }) },
+          { id: "d2", name: "read_file", arguments: JSON.stringify({ path: "sub/s2.ps1" }) },
+        ], finishReason: turn === 1 ? "tool_calls" : "stop", usage: { prompt_tokens: 40, completion_tokens: 10 }, ms: 5 }) },
+        host, onEvent: () => {},
+        settings: () => ({ model: "model-a", assistModels: [], compactAt: 100000, maxRounds: 4, readOnly: true, isSubagent: true }),
+      });
+      await eng.ask(chat, "read");
+      const owners = chat.messages.filter((m) => m.role === "tool" && /SUB_RULE_UNIQUE/.test(m.content));
+      assert.equal(owners.length, 1, `P2-1 (commitRules=${withCommit}): delegated 2-call read delivers folder rule once`);
+      assert.equal(chat.agentsSeen?.length, 1);
+    }
+
+    // P2-2: readUpperBound does 0 sync statSync calls with unrelated clean open tab and never throws.
+    {
+      const { tools } = makeHarness(root);
+      const unrelated = path.join(root, "big1.txt");
+      vscodeStub.workspace.textDocuments.push({ uri: vscodeStub.Uri.file(unrelated), isDirty: false, isClosed: false, version: 1, getText: () => "" });
+      const origStat = fs.statSync;
+      let syncStats = 0;
+      t.mock.method(fs, "statSync", (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+        syncStats++;
+        return origStat.call(fs, p, ...rest);
+      });
+      try {
+        const b = tools.readUpperBound({ full: path.join(sub, "s1.ps1"), leafSize: 30 }, {}, 40256);
+        assert.ok(typeof b === "number" && b < 2000, "P2-2: small file gets tight upper bound");
+        assert.equal(syncStats, 0, "P2-2: readUpperBound performs 0 sync statSync calls with clean open tab");
+      } finally {
+        vscodeStub.workspace.textDocuments.length = 0;
+        t.mock.restoreAll();
+      }
+    }
+
+    // P2-3: Growing tiny files #1..#3 to 30 KB mid-flight after #4..#8 settle caps #1..#3 so #5..#8 never flip to Not run.
+    {
+      const gDir = path.join(root, "grow");
+      fs.mkdirSync(gDir, { recursive: true });
+      for (let i = 1; i <= 8; i++) fs.writeFileSync(path.join(gDir, `g${i}.txt`), i === 4 ? bigBody : "tiny\n");
+      const { panel, chat, tools } = makeHarness(root);
+      const childTools = tools.forChat(chat);
+      const gates = [1, 2, 3].map(() => gate());
+      const origRead = childTools.readResolved.bind(childTools);
+      childTools.readResolved = async (file, args, c, signal, bytes, ctx) => {
+        const m = /g([123])\.txt$/.exec(file.shown);
+        if (m) await gates[Number(m[1]) - 1].promise;
+        return origRead(file, args, c, signal, bytes, ctx);
+      };
+      panel.toolsFor = () => childTools;
+      let turn = 0;
+      panel.replyFor = async () => ++turn === 1 ? {
+        content: "",
+        calls: Array.from({ length: 8 }, (_, i) => ({ id: `gr${i + 1}`, name: "read_file", arguments: JSON.stringify({ path: `grow/g${i + 1}.txt` }) })),
+        finishReason: "tool_calls", usage: { prompt_tokens: 50, completion_tokens: 20 }, ms: 5,
+      } : { content: "Done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 80, completion_tokens: 5 }, ms: 5 };
+      const run = panel.beginRun(chat, { tools: childTools });
+      const exec = panel.executeRun(run, () => run.engine.ask(chat, "Grow test"));
+      await until(() => {
+        const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+        return steps.length === 8 && steps.slice(3).every((/** @type {any} */ s) => !s.pending && !s.failed);
+      });
+      // Grow g1..g3 to 30 KB AFTER g4..g8 already received live checkmarks!
+      for (const i of [1, 2, 3]) fs.writeFileSync(path.join(gDir, `g${i}.txt`), bigBody);
+      for (const g of gates) g.resolve();
+      await exec;
+      const msgs = chat.messages.filter((m) => m.role === "tool");
+      assert.equal(msgs.length, 8);
+      for (const idx of [4, 5, 6, 7]) {
+        assert.equal(msgs[idx].meta.failed, false, `P2-3: g${idx + 1} never retroactively flips from checkmark to Not run`);
+      }
+    }
+  }
 });
