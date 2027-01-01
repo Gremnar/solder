@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.4 (2027-01-01)
+
+- **Faster reads, edits and searches on network drives.** Solder reads closed files in one asynchronous disk read without opening a VS Code editor buffer. Repeated reads and edits on mapped drives briefly reuse verified path and root checks. Clean edits to closed files handled by extensions no longer open hidden tabs to wait for diagnostics. The outline no longer treats symbol names as file paths, and fallback regular expression searches read files concurrently while keeping results in a consistent order.
+- **Live progress checkmarks for tool batches.** Each parallel read gets a checkmark as soon as it finishes, even when an earlier read is still running. Completed steps stay checked. Solder still attaches subfolder `AGENTS.md` instructions in request order and shows live Assist steps immediately.
+- **Smoother sidebar animations and scrolling.** Solder updates individual rows in place so spinners keep moving on active steps. Expanded tool output stays scrollable, streaming text appears without a blur effect on each chunk, and question cards slide smoothly into view above the composer.
+
 ## 0.13.3 (2027-01-01)
 
 - **Clarifying questions during a turn (`ask_user`).** In native Tool chats, including Read-Only, `/plan` and `/review`, Solder can pause to ask one to five focused questions. Cards appear one at a time above the composer. Choose one or more options as the question allows, or type a text-only answer. You can always add a custom note. A **Recommended** badge never selects an option for you.
