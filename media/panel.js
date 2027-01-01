@@ -4373,7 +4373,11 @@
       };
       const oldLastUser = lastUserKey(state?.chat?.items);
       const newLastUser = Array.isArray(message.chat?.items) ? lastUserKey(message.chat.items) : oldLastUser;
-      const urgent = (message.approvals && message.approvals.length > 0) || !!message.error || (!!newLastUser && newLastUser !== oldLastUser) || (finished && !reveal.buffer);
+      // Once streamed prose has committed and live tool steps are active (Assist or Tool lane), flush any buffered
+      // reveal immediately so running spinners and live checkmarks are never held back behind reveal.timer.
+      const hasLiveSteps = !message.live && !!message.busy && !message.finishing
+        && Array.isArray(message.chat?.items) && message.chat.items.at(-1)?.kind === "step";
+      const urgent = (message.approvals && message.approvals.length > 0) || !!message.error || (!!newLastUser && newLastUser !== oldLastUser) || hasLiveSteps || (finished && !reveal.buffer);
       if (reveal.timer && state && message.chat.id === state.chat.id && !screen(message) && !screen(state)) {
         if (!urgent) {
           reveal.pending = message;

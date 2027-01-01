@@ -407,7 +407,21 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   onMessage({ data: baseState({ assist: false, model: "model-a-tools", live: "Working on your request right now." }) });
   assert.equal(elements.get("model-tag").textContent, "Assist", "non-urgent state deferred behind fade-in");
 
-  // Urgent state with an approval card flushes the fade-in timer and applies immediately.
+  // Once streamed prose commits and live tool steps start (busy, non-finishing, live empty, trailing step), flush reveal immediately.
+  onMessage({ data: baseState({
+    busy: true, live: "",
+    chat: { id: "c1", title: "Test", itemsKey: "assist-steps", items: [
+      { kind: "user", key: "u1", text: "Inspect", chips: [] },
+      { kind: "answer", key: "a1", text: "Inspecting project files." },
+      { kind: "step", id: "s1", label: "find_files *.js", running: true, pending: true },
+      { kind: "step", id: "s2", label: "read_file a.js", summary: "Read a.js · 2 lines", pending: false },
+    ] },
+  }) });
+  assert.equal(revealTimers.size, 0, "fade-in timer flushed immediately when live tool steps arrive");
+
+  // Restart streaming fade-in and verify urgent approval card flushes it immediately.
+  onMessage({ data: { type: "live", text: "Checking one more detail now." } });
+  assert.ok(revealTimers.size > 0, "fade-in timer restarted");
   onMessage({ data: baseState({ assist: false, model: "model-a-tools", approvals: [{ id: "a1", label: "Edit app.js", reason: "Change", diff: false }] }) });
   assert.equal(revealTimers.size, 0, "fade-in timer flushed on approval");
   assert.equal(elements.get("model-tag").textContent, "", "urgent state applied immediately");

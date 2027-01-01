@@ -6,6 +6,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { execFileSync } = require("node:child_process");
 const Module = /** @type {any} */ (require("node:module"));
 
 /** @type {Map<string, any>} */
@@ -823,6 +824,46 @@ test("P1/P2 safety regressions: replaced pinned folder, warm mapped plainAnchor,
     const rAp = await hAp.runTool("edit_file", eAp, { chat, signal: new AbortController().signal, reason: null, onChange: async () => {} });
     assert.equal(rAp.failed, true, "P1-3: replacing nested child dir during applyEdit rejects edit_file");
     assert.equal(fs.readFileSync(path.join(childDir, "a.ps1"), "utf8"), "old\n", "P1-3: document.save() never writes new to replacement dir");
+    // P1-2: Transient one-shot EIO on pre-backup directoryAnchorAsync retries once (catching backup-time swap),
+    // while persistent EIO fails cleanly before backup without silently disabling the parent identity check.
+    for (const persistent of [false, true]) {
+      resetNested();
+      const sEio = baseTools.forChat({});
+      sEio.problemsAfter = async () => ({ text: "", summary: "" });
+      const origBk2 = sEio.backup.bind(sEio);
+      sEio.backup = async (...a) => {
+        const r = await origBk2(...a);
+        if (!persistent) {
+          fs.renameSync(childDir, childAside);
+          fs.mkdirSync(childDir, { recursive: true });
+          fs.writeFileSync(path.join(childDir, "a.ps1"), "old\n");
+        }
+        return r;
+      };
+      const origPLstat = fs.promises.lstat;
+      let eioHits = 0;
+      t.mock.method(fs.promises, "lstat", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+        if (path.resolve(String(p)).toLowerCase() === path.resolve(childDir).toLowerCase()
+            && String(new Error().stack || "").includes("directoryAnchorAsync")) {
+          if (persistent || eioHits === 0) {
+            eioHits++;
+            throw Object.assign(new Error("EIO"), { code: "EIO" });
+          }
+        }
+        return origPLstat.call(fs.promises, p, ...rest);
+      });
+      try {
+        const hEio = mkHost(sEio);
+        const eEio = { path: "nested-proj/a.ps1", old_text: "old", new_text: "new" };
+        hEio.needsApproval("edit_file", eEio);
+        const rEio = await hEio.runTool("edit_file", eEio, { chat, signal: new AbortController().signal, reason: null, onChange: async () => {} });
+        assert.equal(rEio.failed, true, `P1-2 (persistent=${persistent}): EIO never disables parent check`);
+        assert.equal(fs.readFileSync(path.join(childDir, "a.ps1"), "utf8"), "old\n", `P1-2 (persistent=${persistent}): file remains untouched`);
+        assert.equal(eioHits, persistent ? 2 : 1, `P1-2 (persistent=${persistent}): retried once on transient EIO`);
+      } finally {
+        t.mock.restoreAll();
+      }
+    }
     fs.rmSync(childDir, { recursive: true, force: true });
     fs.rmSync(childAside, { recursive: true, force: true });
   }
@@ -958,20 +999,40 @@ test("P1/P2 safety regressions: replaced pinned folder, warm mapped plainAnchor,
     }
   }
 
-  // P2-4 / P2-6: _invalidatePathCaches clears _gitPathCache, and changes resolves rev-parse --show-toplevel fresh across nested git repos.
+  // P2-4 / P2-6: _invalidatePathCaches clears _gitPathCache, and changes resolves rev-parse --show-toplevel fresh across newly created nested git repos.
   {
     const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
     baseTools._gitPathCache = { value: "C:\\git.exe", at: Date.now() };
     baseTools._invalidatePathCaches();
     assert.equal(baseTools._gitPathCache.value, "", "P2-6: _invalidatePathCaches clears _gitPathCache");
+
+    const nestedRepo = path.join(ws, "nested-git");
+    fs.mkdirSync(nestedRepo, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: ws, windowsHide: true });
+    fs.writeFileSync(path.join(ws, "parent.txt"), "parent\n");
+    execFileSync("git", ["add", "parent.txt"], { cwd: ws, windowsHide: true });
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], { cwd: ws, windowsHide: true });
+    fs.writeFileSync(path.join(nestedRepo, "note.txt"), "hello nested\n");
+    // Prime parent changes call before creating the nested git repo (parent has a commit).
+    const beforeNested = await baseTools.changes({ path: "nested-git" }, new AbortController().signal);
+    assert.match(beforeNested.output, /note\.txt/);
+    assert.ok(!beforeNested.output.includes("no commits yet"), "P2-4: before nested init, changes resolves committed parent git repo");
+    execFileSync("git", ["init", "-q"], { cwd: nestedRepo, windowsHide: true });
+    const nestedRes = await baseTools.changes({ path: "nested-git" }, new AbortController().signal);
+    assert.match(nestedRes.output, /note\.txt/, "P2-4: fresh rev-parse immediately detects newly created nested git repo");
+    assert.match(nestedRes.output, /no commits yet/, "P2-4: changes switches immediately to the unborn nested repository");
+    fs.rmSync(nestedRepo, { recursive: true, force: true });
+    fs.rmSync(path.join(ws, ".git"), { recursive: true, force: true });
+    fs.rmSync(path.join(ws, "parent.txt"), { force: true });
   }
 
-  // P2-5 / P2-7: Clean open editor advancing version & disk mid-read (both >256 KiB and double-advance small files) never returns stale bytes.
+  // P2-5 / P2-7 / P2-3: Clean open editor advancing version & disk mid-read (both >256 KiB and double-advance small files)
+  // AND closing a clean 300 KB tab mid-read never return stale bytes from the old or closed buffer.
   {
     for (const mode of ["large", "double"]) {
       const f = path.join(ws, `clean-race-${mode}.ps1`);
-      const pad = mode === "large" ? "x".repeat(300_000) + "\n" : "";
-      fs.writeFileSync(f, pad + "old version\n");
+      const pad = mode === "large" ? "\n" + "x".repeat(300_000) + "\n" : "\n";
+      fs.writeFileSync(f, "old version" + pad);
       docs.length = 0;
       const doc = await vscodeApi.workspace.openTextDocument(vscodeApi.Uri.file(f));
       const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
@@ -982,7 +1043,7 @@ test("P1/P2 safety regressions: replaced pinned folder, warm mapped plainAnchor,
         const buf = await origPRead.call(fs.promises, p, ...rest);
         if (path.resolve(String(p)).toLowerCase() === path.resolve(f).toLowerCase() && reads < maxAdvances) {
           reads++;
-          const next = pad + `latest saved ${reads}\n`;
+          const next = `latest saved ${reads}` + pad;
           doc._text = next;
           doc.version++;
           fs.writeFileSync(f, next);
@@ -990,10 +1051,36 @@ test("P1/P2 safety regressions: replaced pinned folder, warm mapped plainAnchor,
         return buf;
       });
       try {
-        const res = await baseTools.readFile({ path: `clean-race-${mode}.ps1`, start_line: 1, end_line: 5 }, Engine.newChat());
+        const res = await baseTools.readFile({ path: `clean-race-${mode}.ps1`, start_line: 1, end_line: 1 }, Engine.newChat());
         const want = `latest saved ${maxAdvances}`;
-        assert.ok(res.output.includes(want) || (mode === "large" && doc.getText().includes(want)), `P2-5 (${mode}): returns latest revision`);
+        assert.ok(res.output.includes(want), `P2-5 (${mode}): returned bytes contain visible latest revision marker`);
         assert.ok(!res.output.includes("old version"), `P2-5 (${mode}): stale bytes must not override newer clean editor`);
+      } finally {
+        t.mock.restoreAll();
+      }
+    }
+
+    // P2-3: Closing a clean 300 KB tab mid-read switches cleanly to fresh disk bytes (never returning closed buffer).
+    {
+      const f = path.join(ws, "close-mid-read.ps1");
+      const before = "before " + "x".repeat(300_000);
+      fs.writeFileSync(f, before);
+      docs.length = 0;
+      const doc = await vscodeApi.workspace.openTextDocument(vscodeApi.Uri.file(f));
+      const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
+      const origPRead = fs.promises.readFile;
+      t.mock.method(fs.promises, "readFile", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+        if (path.resolve(String(p)).toLowerCase() === path.resolve(f).toLowerCase() && !doc.isClosed) {
+          doc.isClosed = true;
+          docs.length = 0;
+          fs.writeFileSync(f, "latest saved after close\n");
+        }
+        return origPRead.call(fs.promises, p, ...rest);
+      });
+      try {
+        const res = await baseTools.readFile({ path: "close-mid-read.ps1", start_line: 1, end_line: 2 }, Engine.newChat());
+        assert.match(res.output, /latest saved after close/, "P2-3: closed tab mid-read returns fresh disk bytes");
+        assert.ok(!res.output.includes("before "), "P2-3: never returns stale closed buffer");
       } finally {
         t.mock.restoreAll();
       }

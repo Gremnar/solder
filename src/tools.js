@@ -1397,6 +1397,7 @@ class WorkspaceTools {
         /** @type {Buffer | undefined} */
         let diskBytes;
         let stable = false;
+        let closedMidRead = false;
         if (raw !== undefined && open === document && openVersion !== undefined
             && !/** @type {any} */ (document).isClosed && !/** @type {any} */ (document).isDirty
             && /** @type {any} */ (document).version === openVersion) {
@@ -1404,13 +1405,49 @@ class WorkspaceTools {
           stable = true;
         }
         for (let attempt = 0; !stable && attempt < 3; attempt++) {
-          const liveDoc = currentOpen() || document;
+          const liveDoc = currentOpen();
+          if (!liveDoc) {
+            // Tab closed before or during retry: read fresh bytes directly from disk while checking for a newly opened tab.
+            const sampled = await fs.promises.readFile(file.full, { signal }).catch(() => undefined);
+            if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+            const reopened = currentOpen();
+            if (reopened) {
+              document = reopened;
+              if (/** @type {any} */ (document).isDirty) break;
+              continue;
+            }
+            if (sampled !== undefined) {
+              diskBytes = sampled;
+              closedMidRead = true;
+              stable = true;
+            }
+            break;
+          }
           document = liveDoc;
           if (/** @type {any} */ (document).isDirty) break;
           const verBefore = /** @type {any} */ (document).version;
           const sampled = await fs.promises.readFile(file.full, { signal }).catch(() => undefined);
           if (signal?.aborted) throw new ToolError(RESULTS.stopped);
-          const afterDoc = currentOpen() || document;
+          const afterDoc = currentOpen();
+          if (!afterDoc) {
+            // Tab closed during the awaited disk read: take a fresh post-close sample (checking for a newly opened tab)
+            // instead of falling back to the stale closed document buffer.
+            const freshAfterClose = await fs.promises.readFile(file.full, { signal }).catch(() => undefined);
+            if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+            const reopened = currentOpen();
+            if (reopened) {
+              document = reopened;
+              if (/** @type {any} */ (document).isDirty) break;
+              continue;
+            }
+            const bytes = freshAfterClose !== undefined ? freshAfterClose : sampled;
+            if (bytes !== undefined) {
+              diskBytes = bytes;
+              closedMidRead = true;
+              stable = true;
+            }
+            break;
+          }
           document = afterDoc;
           if (/** @type {any} */ (document).isDirty) break;
           if (afterDoc === liveDoc && !/** @type {any} */ (document).isClosed
@@ -1419,7 +1456,12 @@ class WorkspaceTools {
             stable = true;
           }
         }
-        if (stable && !/** @type {any} */ (document).isDirty && diskBytes !== undefined) {
+        if (closedMidRead && diskBytes !== undefined) {
+          const decoded = decodeText(diskBytes);
+          if (decoded === null) throw new ToolError(RESULTS.notText(file.shown));
+          const all = decoded.split(/\r\n|\r|\n/);
+          document = { lineCount: all.length, lineAt: (index) => ({ text: all[index] }), getText: () => decoded };
+        } else if (stable && !/** @type {any} */ (document).isDirty && diskBytes !== undefined) {
           let fresh = diskTextIfNewer(/** @type {any} */ (document), file.full, diskBytes);
           if (fresh === null && document.getText().includes("\uFFFD") && isWindows1252(diskBytes)) {
             fresh = decodeText(diskBytes);
@@ -3329,6 +3371,30 @@ class WorkspaceTools {
 
   // ------------------------------------------------------------------ edit_file --
 
+  /** Capture the live pre-backup parent directory chain before rules/backup. Distinguishes genuinely absent
+   * directories (when creating a new file in new folders) from transient metadata failures (EIO/EBUSY/EACCES):
+   * retries once asynchronously on transient failure and fails cleanly if it still cannot be sampled, so a transient
+   * error never silently disables the parent-replacement check. Zero extra calls on healthy shares.
+   * @param {any} file @param {boolean} existingFile */
+  async _samplePreBackupAnchor(file, existingFile) {
+    const anchorRoot = this.rootOf(file.full);
+    if (!anchorRoot || process.platform !== "win32" || !/^[a-z]:\\/i.test(file.full)) return null;
+    /** @type {{status?: string}} */
+    let info = {};
+    let anchor = await directoryAnchorAsync(file.full, anchorRoot, info);
+    if (anchor) return anchor;
+    if (info.status === "symlink") return null;
+    if (info.status === "missing" && !existingFile) return null;
+    // Transient metadata error (or existing file's parent unexpectedly missing): retry once asynchronously.
+    info = {};
+    anchor = await directoryAnchorAsync(file.full, anchorRoot, info);
+    if (anchor) return anchor;
+    if (info.status === "symlink") return null;
+    if (info.status === "missing" && !existingFile) return null;
+    this._invalidatePathCaches();
+    throw new ToolError(info.status === "missing" ? TEXTS.targetChanged : RESULTS.notWritable(file.shown));
+  }
+
   /**
    * @param {any} args @param {any} chat
    * @param {{group: string, more: boolean}} [hint] the reply this edit is in, and whether it edits this file again later
@@ -3337,9 +3403,7 @@ class WorkspaceTools {
   async editFile(args, chat, hint, /** @type {any} */ ctx = {}) {
     const file = ctx.resolved || this.resolve(args.path);
     const { document, text, old, found, diskBefore } = await this.plannedEdit(args, ctx.signal, file);
-    const anchorRoot = this.rootOf(file.full);
-    const preBackupAnchor = anchorRoot && process.platform === "win32" && /^[a-z]:\\/i.test(file.full)
-      ? await directoryAnchorAsync(file.full, anchorRoot) : null;
+    const preBackupAnchor = await this._samplePreBackupAnchor(file, true);
     // A folder with rules the model hadn't seen when it wrote this: they come back, and the edit waits for its next call.
     const rules = await this.rulesFirstAsync(file, chat, ctx.signal, ctx);
     if (rules) return rules;
@@ -3426,9 +3490,7 @@ class WorkspaceTools {
     const previous = exists ? (open ? open.getText() : decodeText(/** @type {Buffer} */ (raw))) : "";
     if (previous === null) throw new ToolError(RESULTS.notText(file.shown)); // a binary file: no text to keep for Undo
     if (exists && hash(previous) === hash(content)) return { unchanged: hash(previous), output: RESULTS.sameContent(file.shown), summary: `${file.shown} · unchanged` };
-    const anchorRoot = this.rootOf(file.full);
-    const preBackupAnchor = anchorRoot && process.platform === "win32" && /^[a-z]:\\/i.test(file.full)
-      ? await directoryAnchorAsync(file.full, anchorRoot) : null;
+    const preBackupAnchor = await this._samplePreBackupAnchor(file, exists);
     const rules = await this.rulesFirstAsync(file, chat, ctx.signal, ctx); // as an edit's
     if (rules) return rules;
     // The default editor decoder can be lossy on a legacy single-byte file.
@@ -4650,11 +4712,14 @@ function directoryAnchor(full, anchorRoot, plainOnly = false) {
 /** Async parallel counterpart of `directoryAnchor(..., true)`: captures the live directory chain
  * (every non-root ancestor via `fs.promises.lstat` plus the root via `fs.promises.stat`) in one parallel round-trip,
  * never consulting cached `_plainDirs` or `rootStat`. Preserves the `ino === 0n` mapped-drive fallback.
- * @param {string} full @param {string} anchorRoot @returns {Promise<{depth: number, digest: string} | null>} */
-async function directoryAnchorAsync(full, anchorRoot) {
+ * When `statusOut` is supplied, records `status: "ok" | "missing" | "symlink" | "error"` so callers can distinguish
+ * genuinely absent parent folders from transient metadata failures (`EIO`/`EBUSY`/`EACCES`).
+ * @param {string} full @param {string} anchorRoot @param {{status?: string}} [statusOut]
+ * @returns {Promise<{depth: number, digest: string} | null>} */
+async function directoryAnchorAsync(full, anchorRoot, statusOut = undefined) {
   const resolved = path.resolve(full);
   const trustedRoot = anchorRoot && within(resolved, anchorRoot) ? path.resolve(anchorRoot) : "";
-  if (!trustedRoot) return null;
+  if (!trustedRoot) { if (statusOut) statusOut.status = "missing"; return null; }
   const trustedKey = trustedRoot.toLowerCase();
   /** @type {string[]} */
   const chain = [];
@@ -4663,10 +4728,10 @@ async function directoryAnchorAsync(full, anchorRoot) {
     if (at.toLowerCase() === trustedKey) break;
     chain.push(at);
     const up = path.dirname(at);
-    if (up === at) return null;
+    if (up === at) { if (statusOut) statusOut.status = "missing"; return null; }
     at = up;
   }
-  if (at.toLowerCase() !== trustedKey) return null;
+  if (at.toLowerCase() !== trustedKey) { if (statusOut) statusOut.status = "missing"; return null; }
   /** @param {{dev: bigint, ino: bigint, birthtimeNs: bigint}} st */
   const dirId = (st) => st.ino === 0n && process.platform === "win32"
     ? [String(st.dev), "0", "0"]
@@ -4676,18 +4741,27 @@ async function directoryAnchorAsync(full, anchorRoot) {
       Promise.all(chain.map((dir) => fs.promises.lstat(dir, { bigint: true }))),
       fs.promises.stat(trustedRoot, { bigint: true }),
     ]);
-    if (!rootSt.isDirectory() || (!rootSt.ino && process.platform !== "win32")) return null;
+    if (!rootSt.isDirectory() || (!rootSt.ino && process.platform !== "win32")) {
+      if (statusOut) statusOut.status = "missing";
+      return null;
+    }
     /** @type {Array<[string, string[]]>} */
     const segments = [];
     for (let i = 0; i < chain.length; i++) {
       const lst = ancStats[i];
-      if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
+      if (lst.isSymbolicLink()) { if (statusOut) statusOut.status = "symlink"; return null; }
+      if (!lst.isDirectory()) { if (statusOut) statusOut.status = "missing"; return null; }
       segments.push([path.basename(chain[i]) || chain[i], dirId(lst)]);
     }
     segments.push([trustedKey, dirId(rootSt)]);
     const payload = JSON.stringify(["plain", trustedKey, path.relative(trustedRoot, resolved).toLowerCase(), segments]);
+    if (statusOut) statusOut.status = "ok";
     return { depth: chain.length, digest: crypto.createHash("sha256").update(payload).digest("hex") };
-  } catch { return null; }
+  } catch (error) {
+    const code = /** @type {any} */ (error)?.code;
+    if (statusOut) statusOut.status = (code === "ENOENT" || code === "ENOTDIR") ? "missing" : "error";
+    return null;
+  }
 }
 
 /** Walk `depth` parent folders up from `path.dirname(full)` to reconstruct the recorded anchor root.

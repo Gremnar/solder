@@ -1103,28 +1103,61 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const maxStepChars = resultCap + 256;
     /** @type {Map<number, number>} */
     const resolvedChars = new Map();
-    /** Enforced per-call output budget whenever an earlier unresolved call's preflight upper bound (< maxStepChars)
-     * was relied on to emit a live checkmark for a later sibling, so mid-flight file growth never flips ✓ to "Not run".
+    /** Per-call reserved preflight upper bound (< maxStepChars) when relied on to emit a live checkmark for a later
+     * sibling, serving as the floor bound while `effectiveBudget` still lets grown calls use genuine spare room.
      * @type {Map<number, number>} */
     const committedCaps = new Map();
+    /** Indices of look-ahead calls whose live checkmark (✓) has already been emitted to the UI.
+     * @type {Set<number>} */
+    const emittedLive = new Set();
     /** @type {Map<number, {id: string, name: string, result: ToolResult}>} */
     const heldDone = new Map();
-    /** Cap a tool output to `resultCap` and any committed budget enforced for earlier live checkmarks.
-     * @param {number} idx @param {string} rawOutput */
-    const fitOutput = (idx, rawOutput) => {
-      const budget = committedCaps.get(idx);
-      if (budget !== undefined && rawOutput.length > budget) {
-        return capped(rawOutput, Math.max(0, Math.min(resultCap, budget - 256)));
+    /** Per-call admission gate: resolves `true` once call `at` passes admission (no approval needed or user clicked
+     * Allow) and `false` once declined, stopped, steered, or skipped. Prevents later look-ahead reads from running,
+     * flashing progress, or entering the transcript while an earlier call's async admission or approval is unresolved.
+     * @type {Map<number, {promise: Promise<boolean>, resolve: (ok: boolean) => void, done: boolean, ok: boolean}>} */
+    const admissionGates = new Map();
+    const gateOf = (/** @type {number} */ at) => {
+      let g = admissionGates.get(at);
+      if (!g) {
+        /** @type {(ok: boolean) => void} */
+        let resolve = () => {};
+        const promise = new Promise((r) => { resolve = r; });
+        g = {
+          promise,
+          done: false,
+          ok: false,
+          resolve: (ok) => {
+            if (g.done) return;
+            g.done = true;
+            g.ok = ok;
+            resolve(ok);
+          },
+        };
+        admissionGates.set(at, g);
       }
-      return capped(rawOutput, resultCap);
+      return g;
     };
+    const waitEarlierAdmissions = (/** @type {number} */ from, /** @type {number} */ at) => {
+      if (at <= from) return undefined;
+      const gates = [];
+      for (let j = from; j < at; j++) gates.push(gateOf(j).promise);
+      return Promise.all(gates).then((results) => results.every(Boolean));
+    };
+    const closeOpenGates = () => {
+      for (const g of admissionGates.values()) g.resolve(false);
+    };
+    /** Unified ignored-argument notice appended identically during live sizing and final serialization.
+     * @param {number} idx */
+    const ignoredNotice = (idx) => parsedAll[idx].ignored?.length
+      ? "\n\n" + TEXTS.ignored(calls[idx].function.name, parsedAll[idx].ignored) : "";
     /** Mathematically safe upper bound for an unresolved earlier sibling using known leaf file size when available,
      * falling back to full `maxStepChars` so genuine batch overflow never emits premature green checkmarks. @param {number} j */
     const unknownEstimate = (j) => {
       const committed = committedCaps.get(j);
       if (committed !== undefined) return committed;
       const callName = calls[j].function.name;
-      const ignoredLen = parsedAll[j].ignored?.length ? 2 + TEXTS.ignored(callName, parsedAll[j].ignored).length : 0;
+      const ignoredLen = ignoredNotice(j).length;
       if (callName === "read_file" && this.host.readUpperBound) {
         const bound = this.host.readUpperBound(callName, parsedAll[j].args, maxStepChars);
         if (typeof bound === "number" && Number.isFinite(bound) && bound >= 0) {
@@ -1133,9 +1166,37 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       }
       return maxStepChars;
     };
+    /** Exact maximum output length call `idx` can use without pushing any already-emitted later call (`k > idx`)
+     * over `batchLimit`. Uses all genuine spare batch room before truncating a grown file. @param {number} idx */
+    const effectiveBudget = (idx) => {
+      let maxAllowed = Infinity;
+      for (const k of emittedLive) {
+        if (k <= idx) continue;
+        let other = 0;
+        for (let m = currentIndex; m < k; m++) {
+          if (m === idx) continue;
+          const known = resolvedChars.get(m);
+          other += known !== undefined ? known : (committedCaps.get(m) ?? unknownEstimate(m));
+        }
+        const room = (batchLimit - 1) - batchChars - other;
+        if (room < maxAllowed) maxAllowed = room;
+      }
+      return maxAllowed;
+    };
+    /** Cap a tool output to `resultCap` and only further cap when keeping it full would overflow already-emitted later calls.
+     * @param {number} idx @param {string} rawOutput */
+    const fitOutput = (idx, rawOutput) => {
+      const normal = capped(rawOutput, resultCap);
+      const budget = effectiveBudget(idx);
+      if (Number.isFinite(budget) && normal.length > budget) {
+        if (budget <= 256) return normal.slice(0, Math.max(0, budget));
+        return capped(rawOutput, Math.max(1, Math.min(resultCap, budget - 256)));
+      }
+      return normal;
+    };
     /** Whether a resolved parallel read is guaranteed to fit under `batchLimit` given still-pending earlier calls.
-     * When returning true using any unresolved `< maxStepChars` preflight bound, locks that bound in `committedCaps`
-     * so mid-flight growth of earlier files can never invalidate already-emitted live checkmarks. @param {number} at */
+     * When returning true using any unresolved `< maxStepChars` preflight bound, records `at` in `emittedLive` and
+     * locks the floor bound in `committedCaps` so mid-flight growth never flips ✓ to "Not run". @param {number} at */
     const canFit = (at) => {
       if (at <= currentIndex) return true;
       const callName = calls[at].function.name;
@@ -1155,6 +1216,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         if (worst >= batchLimit) return false;
       }
       if (worst < batchLimit) {
+        emittedLive.add(at);
         for (const [j, est] of usedBounds) {
           const prev = committedCaps.get(j);
           if (prev === undefined || est < prev) committedCaps.set(j, est);
@@ -1169,7 +1231,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         if (idx <= currentIndex) { heldDone.delete(idx); continue; }
         if (!canFit(idx)) continue;
         heldDone.delete(idx);
-        const rawOut = fitOutput(idx, String(item.result.output || ""));
+        const rawOut = fitOutput(idx, String(item.result.output || "") + ignoredNotice(idx));
         const liveOut = item.name === "delegate" ? "" : item.result.keep ? rawOut + "\n\n" + item.result.keep : rawOut;
         this.emit({ type: "step-done", chat: chat.id, id: item.id, name: item.name, ms: item.result.ms,
           failed: !!item.result.failed, summary: item.result.summary, hasOutput: !!liveOut,
@@ -1177,7 +1239,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       }
     };
     const settledAt = (/** @type {number} */ at) => (/** @type {ToolResult} */ res) => {
-      const fitted = fitOutput(at, String(res.output || ""));
+      const fitted = fitOutput(at, String(res.output || "") + ignoredNotice(at));
       resolvedChars.set(at, fitted.length);
       const fit = canFit(at);
       if (!fit) heldDone.set(at, { id: calls[at].id, name: calls[at].function.name, result: res });
@@ -1313,8 +1375,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         }
         prints.add(print);
         // together just checked this read, synchronously. Admission still
-        // rechecks the path, including after any approval wait.
-        const work = this._runOne(chat, calls[at].id, calls[at].function.name, parsedAll[at].args, labelOf(calls[at].function.name, parsedAll[at].args), signal, undefined, checkpoint(at), assignment(at), null, settledAt(at), canDeferRules, true);
+        // rechecks the path, including after any approval wait, and waits on
+        // earlier siblings' admission gates before running or publishing output.
+        const work = this._runOne(chat, calls[at].id, calls[at].function.name, parsedAll[at].args, labelOf(calls[at].function.name, parsedAll[at].args), signal, undefined, checkpoint(at), assignment(at), null, settledAt(at), canDeferRules, true, gateOf(at), waitEarlierAdmissions(from, at));
         work.catch(() => {}); // awaited in its turn; never an unhandled rejection if that turn doesn't come
         ahead.set(at, work);
         running++;
@@ -1340,12 +1403,21 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           evaluatedProposal ||= !!parsed.problem || automatic.decision.has(index);
         }
         const decision = automatic?.decision.get(index);
-        if (ahead.has(index) && (skip || name === "delegate")) {
+        if (ahead.has(index) && name === "delegate") {
           // A launched worker owns a real result even if Stop, policy or the budget changed.
           seen.add(fingerprint(name, parsed.args));
           if (!skip && together(index)) startAhead(index);
           const pre = await /** @type {Promise<any>} */ (ahead.get(index));
           result = pre?._deferToTurn ? { output: skip || TEXTS.notRun, summary: "Not run: " + label, failed: true } : pre;
+        } else if (ahead.has(index) && skip) {
+          seen.add(fingerprint(name, parsed.args));
+          const pre = await /** @type {Promise<any>} */ (ahead.get(index));
+          if (pre?._deferToTurn || skip === TEXTS.notRun) {
+            if (pre && !pre._deferToTurn) this.host.commitRules?.(chat, pre, { delivered: false });
+            result = { output: skip, summary: "Not run: " + label, failed: true };
+          } else {
+            result = pre;
+          }
         } else if (skip) {
           result = { output: skip, summary: "Not run: " + label, failed: true };
         } else if (!within[index]) {
@@ -1484,7 +1556,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           if (name === "delegate") attemptedWorker = true;
           const start = () => {
             const readReason = !started && name === "read_file" ? this.host.needsApproval(name, parsed.args) : undefined;
-            const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index), readReason, settledAt(index), canDeferRules, false);
+            const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index), readReason, settledAt(index), canDeferRules, false, gateOf(index));
             ahead.set(index, work);
             work.catch(() => {});
             if (started || (readReason !== undefined ? !readReason : together(index))) startAhead(index);
@@ -1507,7 +1579,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           } else result = await start();
           // Look-ahead sibling discovered async that it needs approval: run it now in its proper request order.
           if (/** @type {any} */ (result)?._deferToTurn) {
-            const realWork = this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index), undefined, settledAt(index), canDeferRules, false);
+            const realWork = this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index), undefined, settledAt(index), canDeferRules, false, gateOf(index));
             ahead.set(index, realWork);
             realWork.catch(() => {});
             result = await realWork;
@@ -1531,10 +1603,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           if (GROUPED.has(name)) dependencies.direct(parsed.args.path);
           else skip = TEXTS.notRun;
         }
-        if (ahead.has(index) && parsed.ignored?.length) result = { ...result, output: result.output + "\n\n" + TEXTS.ignored(name, parsed.ignored) };
+        if (ahead.has(index) && parsed.ignored?.length) result = { ...result, output: result.output + ignoredNotice(index) };
         // `keep` (a folder's AGENTS.md, your note) isn't tool output: it survives the result being cut.
         reconcile(index, result);
-        if (!result.failed && !signal.aborted) this.host.commitRules?.(chat, result, { delivered: true });
         if (isEditDelegate(index) && decision !== "duplicate" && !signal.aborted) {
           dependencies.editor(parsed.args.paths, result);
         }
@@ -1545,6 +1616,12 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           this.previousScouts.set(task, prior);
         }
         let output = fitOutput(index, result.output);
+        // Commit deferred rules strictly in request order; never mark a self-read rule file (AGENTS.md) as seen
+        // if its body was truncated by resultCap or batch-budget capping so the next read still delivers the rule.
+        if (!result.failed && !signal.aborted) {
+          const truncated = output !== result.output;
+          this.host.commitRules?.(chat, result, { delivered: !truncated });
+        }
         // Keep the full 24k excerpt for a single run call, but enforce batchLimit across multiple run calls in one reply
         // while preserving exit status and never telling the model to re-run an already executed command.
         if (name === "run" && result.invocation && runExecuted > 1 && batchChars + output.length > batchLimit) {
@@ -1574,6 +1651,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
             ...(hasChanges ? { changes: result.changes } : {}) } };
         chat.messages.push(message);
         added.push(message);
+        gateOf(index).resolve(!skip && !signal.aborted && !this.steers.length);
+        emittedLive.delete(index);
         resolvedChars.delete(index);
         committedCaps.delete(index);
         heldDone.delete(index);
@@ -1604,13 +1683,15 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       }
     } catch (error) {
       failure.abort();
+      closeOpenGates();
       // Even saving/emitting can fail mid-batch. Drain before _settle, keeping wire order.
       for (let at = added.length; at < calls.length; at++) {
         const call = calls[at];
         const name = call.function.name;
         const label = labelOf(name, parsedAll[at].args);
         const work = ahead.get(at);
-        const result = reconcile(at, (await work?.catch(() => null)) || {
+        const settledWork = await work?.catch(() => null);
+        const result = reconcile(at, (settledWork && !/** @type {any} */ (settledWork)._deferToTurn ? settledWork : null) || {
           output: assistant.meta?.pendingChanges?.[at] ? TEXTS.recovered : TEXTS.notRunFailed, summary: "Interrupted: " + label, failed: true,
         });
         chat.messages.push({ role: "tool", tool_call_id: call.id,
@@ -2130,21 +2211,48 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     /** @type {string | null | undefined} */ readReason = undefined,
     /** @type {((result: ToolResult) => {fit: boolean, output?: string, after?: () => void}) | undefined} */ onSettled = undefined,
     /** @type {boolean} */ deferRules = false,
-    /** @type {boolean} */ lookAhead = false) {
+    /** @type {boolean} */ lookAhead = false,
+    /** @type {{resolve: (ok: boolean) => void} | undefined} */ admissionGate = undefined,
+    /** @type {Promise<boolean> | undefined} */ waitEarlier = undefined) {
     let reason;
     const asyncApproval = name === "read_file" && !readReason ? this.host.needsApprovalAsync?.(name, args) : undefined;
     if (asyncApproval) {
       const checked = await untilStopped(asyncApproval, signal);
-      if (checked === STOPPED || signal.aborted) return { output: TEXTS.stoppedRunning, summary: label + " · stopped", failed: true };
+      if (checked === STOPPED || signal.aborted) {
+        admissionGate?.resolve(false);
+        return { output: TEXTS.stoppedRunning, summary: label + " · stopped", failed: true };
+      }
+      if (this.steers.length) {
+        admissionGate?.resolve(false);
+        return lookAhead
+          ? /** @type {any} */ ({ _deferToTurn: true, output: "", summary: "" })
+          : { output: TEXTS.notRunSteered, summary: "Not run: " + label, failed: true };
+      }
       reason = checked;
-      // Never pop an out-of-order approval card from a look-ahead sibling; defer to its proper request turn.
+      // Never pop an out-of-order approval card from a look-ahead sibling; leave its gate open so later siblings wait
+      // until this call reaches its proper request turn and the user allows or declines it.
       if (reason && lookAhead) return /** @type {any} */ ({ _deferToTurn: true, output: "", summary: "" });
     } else {
       reason = name === "read_file" && readReason !== undefined ? readReason : this.host.needsApproval(name, args);
     }
+    if (lookAhead && waitEarlier) {
+      const earlierOk = await untilStopped(waitEarlier, signal);
+      if (earlierOk === STOPPED || signal.aborted) {
+        admissionGate?.resolve(false);
+        return { output: TEXTS.stoppedRunning, summary: label + " · stopped", failed: true };
+      }
+      if (!earlierOk || this.steers.length) {
+        admissionGate?.resolve(false);
+        return /** @type {any} */ ({ _deferToTurn: true, output: "", summary: "" });
+      }
+    }
     const stamp = reason || name === "move_item" || name === "remove_item" ? this.host.approvalStamp?.(name, args) : undefined;
     let note = "";
     if (reason) {
+      if (this.steers.length) {
+        admissionGate?.resolve(false);
+        return { output: TEXTS.notRunSteered, summary: "Not run: " + label, failed: true };
+      }
       const asked = Date.now();
       const answer = await new Promise((resolve) => {
         this.approvals.set(id, resolve);
@@ -2153,19 +2261,22 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       this.waited = (this.waited || 0) + (Date.now() - asked); // waiting on you isn't working
       this.emit({ type: "approval-done", chat: chat.id, id, decision: answer.decision });
       // Stop answers open cards with "decline": that's a stop, not the user saying no.
-      if (signal.aborted) return { output: TEXTS.notRunStopped, summary: "Not run: " + label, failed: true };
+      if (signal.aborted) { admissionGate?.resolve(false); return { output: TEXTS.notRunStopped, summary: "Not run: " + label, failed: true }; }
       if (answer.decision === "withdrawn" || (answer.decision === "allow" && this.steers.length)) {
+        admissionGate?.resolve(false);
         return { output: TEXTS.notRunSteered, summary: "Not run: " + label, failed: true };
       }
       note = (answer.note || "").trim();
       // Read-only mode came on while this waited for your answer: Allow doesn't run it.
-      if (answer.decision === "allow" && this._readOnlyNow(name, args)) return { output: TEXTS.readOnly, summary: "Not run (read-only mode): " + label, failed: true };
-      if (answer.decision === "allow" && this._turnReadOnlyNow(name, chat, args)) return { output: TEXTS.readOnlyTurn, summary: "Not run (plan/review): " + label, failed: true };
+      if (answer.decision === "allow" && this._readOnlyNow(name, args)) { admissionGate?.resolve(false); return { output: TEXTS.readOnly, summary: "Not run (read-only mode): " + label, failed: true }; }
+      if (answer.decision === "allow" && this._turnReadOnlyNow(name, chat, args)) { admissionGate?.resolve(false); return { output: TEXTS.readOnlyTurn, summary: "Not run (plan/review): " + label, failed: true }; }
       if (answer.decision !== "allow") {
+        admissionGate?.resolve(false);
         return { output: TEXTS.declined + (note ? "\n\n" + TEXTS.userNote(note) : ""),
           summary: "Declined: " + label + (note ? " · with your note" : ""), failed: true, declined: true };
       }
     }
+    admissionGate?.resolve(true);
     const began = Date.now();
     this.emit({ type: "running", chat: chat.id, id, label, since: began });
     let result;

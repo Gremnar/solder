@@ -880,15 +880,19 @@ test("P2-1/P2-2/P3-3 regressions: genuine 30k overflow holds #5..#8, overflowed 
     }
   }
 
-  // 4. P3-1: Stalling call #1's leaf fs.promises.lstat does not block calls #2..#8 from completing live.
+  // 4. P3-1 + P2-1: Stalling call #1's leaf fs.promises.lstat does not block calls #2..#8 from preflighting lstat
+  //    concurrently, while keeping calls #2..#8 behind call #1's admission barrier until call #1's lstat resolves.
   {
     const { panel, chat, tools } = makeHarness(root);
     const childTools = tools.forChat(chat);
     panel.toolsFor = () => childTools;
     const lstatGate = gate();
     const origPLstat = fs.promises.lstat;
+    let lstatOthers = 0;
     t.mock.method(fs.promises, "lstat", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
-      if (String(p).endsWith("s1.ps1")) await lstatGate.promise;
+      const base = path.basename(String(p));
+      if (base === "s1.ps1") await lstatGate.promise;
+      else if (/^s[2-8]\.ps1$/.test(base)) lstatOthers++;
       return origPLstat.call(fs.promises, p, ...rest);
     });
     try {
@@ -900,11 +904,12 @@ test("P2-1/P2-2/P3-3 regressions: genuine 30k overflow holds #5..#8, overflowed 
       } : { content: "Done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 80, completion_tokens: 5 }, ms: 5 };
       const run = panel.beginRun(chat, { tools: childTools });
       const exec = panel.executeRun(run, () => run.engine.ask(chat, "Leaf lstat non-blocking"));
-      const mid = await until(() => {
-        const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
-        return steps.length === 8 && steps[0].pending && steps.slice(1).every((/** @type {any} */ s) => !s.pending && !s.failed) ? steps : null;
-      });
-      assert.ok(mid, "P3-1: calls #2..#8 finish live while call #1 leaf lstat is stalled");
+      const preflighted = await until(() => lstatOthers >= 7, 1500);
+      assert.ok(preflighted, "P3-1: calls #2..#8 preflight lstat concurrently while call #1 leaf lstat is stalled");
+      const midSteps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+      assert.equal(midSteps.length, 8);
+      assert.equal(midSteps.slice(1).every((/** @type {any} */ s) => s.pending && !s.running), true,
+        "P2-1: calls #2..#8 stay pending behind call #1's unresolved admission");
       lstatGate.resolve();
       await exec;
       assert.equal(chat.messages.filter((m) => m.role === "tool").length, 8);
@@ -988,10 +993,11 @@ test("P2-1/P2-2/P3-3 regressions: genuine 30k overflow holds #5..#8, overflowed 
       } : { content: "Done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 80, completion_tokens: 5 }, ms: 5 };
       const run = panel.beginRun(chat, { tools: childTools });
       const exec = panel.executeRun(run, () => run.engine.ask(chat, "Grow test"));
-      await until(() => {
+      const settledMid = await until(() => {
         const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
-        return steps.length === 8 && steps.slice(3).every((/** @type {any} */ s) => !s.pending && !s.failed);
+        return steps.length === 8 && steps.slice(3).every((/** @type {any} */ s) => !s.pending && !s.failed) ? steps : null;
       });
+      assert.ok(settledMid, "P2-3: g4..g8 actually posted as settled before growing g1..g3");
       // Grow g1..g3 to 30 KB AFTER g4..g8 already received live checkmarks!
       for (const i of [1, 2, 3]) fs.writeFileSync(path.join(gDir, `g${i}.txt`), bigBody);
       for (const g of gates) g.resolve();
@@ -1001,6 +1007,205 @@ test("P2-1/P2-2/P3-3 regressions: genuine 30k overflow holds #5..#8, overflowed 
       for (const idx of [4, 5, 6, 7]) {
         assert.equal(msgs[idx].meta.failed, false, `P2-3: g${idx + 1} never retroactively flips from checkmark to Not run`);
       }
+    }
+
+    // 6. P2-1: Async junction approval preserves decline & Steer ordering (later siblings stay waiting, skipped on decline, no stale card on Steer).
+    if (process.platform === "win32") {
+      const extDir = fs.mkdtempSync(path.join(os.tmpdir(), "solder-bp-ext-"));
+      t.after(() => fs.rmSync(extDir, { recursive: true, force: true }));
+      fs.writeFileSync(path.join(extDir, "outside.txt"), "EXTERNAL_SECRET\n");
+      const jLink = path.join(root, "jlink");
+      fs.symlinkSync(extDir, jLink, "junction");
+      fs.writeFileSync(path.join(root, "before.txt"), "INTERNAL_BEFORE\n");
+      fs.writeFileSync(path.join(root, "fast.txt"), "INTERNAL_LATER\n");
+
+      for (const calls of [
+        ["jlink/outside.txt", "fast.txt"],
+        ["before.txt", "jlink/outside.txt", "fast.txt"],
+      ]) {
+        const { panel, chat, tools } = makeHarness(root);
+        const child = tools.forChat(chat);
+        const readCalls = /** @type {string[]} */ ([]);
+        const origRead = child.readResolved.bind(child);
+        child.readResolved = async (f, ...rest) => { readCalls.push(f.shown); return origRead(f, ...rest); };
+        let turn = 0;
+        panel.replyFor = async () => ++turn === 1 ? {
+          content: "",
+          calls: calls.map((p, i) => ({ id: `jl${i + 1}`, name: "read_file", arguments: JSON.stringify({ path: p }) })),
+          finishReason: "tool_calls", usage: { prompt_tokens: 50, completion_tokens: 15 }, ms: 5,
+        } : { content: "Done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 60, completion_tokens: 5 }, ms: 5 };
+        const run = panel.beginRun(chat, { tools: child });
+        const exec = panel.executeRun(run, () => run.engine.ask(chat, "Read junction"));
+        const card = await until(() => run.approvals?.[0], 2000);
+        assert.ok(card, "P2-1: junction read opens approval card");
+        await sleep(60);
+        assert.equal(readCalls.includes("fast.txt"), false, "P2-1: later sibling never reads before junction decision");
+        const midSteps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+        assert.equal(midSteps.at(-1).pending, true, "P2-1: later sibling stays waiting in UI");
+        assert.equal(midSteps.at(-1).running, false, "P2-1: later sibling is not running in UI");
+        run.engine.decide(card.id, { decision: "decline" });
+        await exec;
+        const toolMsgs = chat.messages.filter((m) => m.role === "tool");
+        assert.equal(toolMsgs.some((m) => m.content.includes("INTERNAL_LATER")), false, "P2-1: declined junction skips fast.txt cleanly");
+      }
+
+      // Steer arriving while junction lstat is pending finishes without opening a stale card.
+      {
+        const { panel, chat, tools } = makeHarness(root);
+        const child = tools.forChat(chat);
+        const lstatHit = gate(), lstatGo = gate();
+        const origPLstat = fs.promises.lstat;
+        t.mock.method(fs.promises, "lstat", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+          if (path.resolve(String(p)).toLowerCase() === path.resolve(jLink).toLowerCase()) {
+            lstatHit.resolve();
+            await lstatGo.promise;
+          }
+          return origPLstat.call(fs.promises, p, ...rest);
+        });
+        try {
+          let turn = 0;
+          panel.replyFor = async () => ++turn === 1 ? {
+            content: "",
+            calls: [
+              { id: "st1", name: "read_file", arguments: JSON.stringify({ path: "jlink/outside.txt" }) },
+              { id: "st2", name: "read_file", arguments: JSON.stringify({ path: "fast.txt" }) },
+            ],
+            finishReason: "tool_calls", usage: { prompt_tokens: 50, completion_tokens: 15 }, ms: 5,
+          } : { content: "Steered.", calls: [], finishReason: "stop", usage: { prompt_tokens: 60, completion_tokens: 5 }, ms: 5 };
+          const run = panel.beginRun(chat, { tools: child });
+          const exec = panel.executeRun(run, () => run.engine.ask(chat, "Read junction steer"));
+          await lstatHit.promise;
+          run.engine.steer("change task");
+          lstatGo.resolve();
+          await exec;
+          assert.equal(run.approvals.length, 0, "P2-1: Steer during pending junction lstat never opens stale approval card");
+          const toolMsgs = chat.messages.filter((m) => m.role === "tool");
+          assert.equal(toolMsgs.some((m) => m.content.includes("INTERNAL_LATER")), false, "P2-1: steered batch never commits fast.txt");
+        } finally {
+          lstatGo.resolve();
+          t.mock.restoreAll();
+        }
+      }
+    }
+
+    // 7. P2-2: Grown AGENTS.md uses spare batch room without needless truncation, and if truncated by real budget cap,
+    //    never marks selfRuleKey as seen so the next read still delivers the rule.
+    {
+      const rDir = path.join(root, "rule-grow");
+      fs.mkdirSync(rDir, { recursive: true });
+      const ruleFile = path.join(rDir, "AGENTS.md");
+      fs.writeFileSync(ruleFile, "TINY_RULE\n");
+      for (let i = 2; i <= 8; i++) fs.writeFileSync(path.join(rDir, `r${i}.txt`), `val${i}\n`);
+      const { panel, chat, tools } = makeHarness(root);
+      const child = tools.forChat(chat);
+      const g1 = gate();
+      const origRead = child.readResolved.bind(child);
+      child.readResolved = async (f, ...rest) => {
+        if (f.shown.endsWith("AGENTS.md")) {
+          await g1.promise;
+          fs.writeFileSync(ruleFile, "123456789\n".repeat(120) + "CRITICAL_MIDDLE_RULE\n" + "123456789\n".repeat(120));
+        }
+        return origRead(f, ...rest);
+      };
+      let turn = 0;
+      panel.replyFor = async () => ++turn === 1 ? {
+        content: "",
+        calls: [
+          { id: "rg1", name: "read_file", arguments: JSON.stringify({ path: "rule-grow/AGENTS.md" }) },
+          ...Array.from({ length: 7 }, (_, i) => ({ id: `rg${i + 2}`, name: "read_file", arguments: JSON.stringify({ path: `rule-grow/r${i + 2}.txt` }) })),
+        ],
+        finishReason: "tool_calls", usage: { prompt_tokens: 60, completion_tokens: 20 }, ms: 5,
+      } : { content: "Done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 70, completion_tokens: 5 }, ms: 5 };
+      const run = panel.beginRun(chat, { tools: child });
+      const exec = panel.executeRun(run, () => run.engine.ask(chat, "Read grown rule"));
+      const mid = await until(() => Array.from(run.steps?.values() ?? []).filter((x) => x.status === "done").length === 7, 2000);
+      assert.ok(mid, "P2-2: siblings #2..#8 finished live");
+      g1.resolve();
+      await exec;
+      const msgs = chat.messages.filter((m) => m.role === "tool");
+      assert.match(msgs[0].content, /CRITICAL_MIDDLE_RULE/, "P2-2: grown AGENTS.md uses spare batch room without truncation");
+
+      // Tight-budget case where grown AGENTS.md MUST be truncated -> selfRuleKey is NOT marked seen!
+      const tDir = path.join(root, "rule-tight");
+      fs.mkdirSync(tDir, { recursive: true });
+      const tightRule = path.join(tDir, "AGENTS.md");
+      fs.writeFileSync(tightRule, "TINY\n");
+      for (let i = 2; i <= 5; i++) fs.writeFileSync(path.join(tDir, `t${i}.txt`), i <= 4 ? bigBody : "small\n");
+      const h2 = makeHarness(root);
+      const child2 = h2.tools.forChat(h2.chat);
+      const gTight = gate();
+      const origRead2 = child2.readResolved.bind(child2);
+      child2.readResolved = async (f, ...rest) => {
+        if (f.shown.endsWith("AGENTS.md")) {
+          await gTight.promise;
+          fs.writeFileSync(tightRule, "a".repeat(25_000) + "\nTIGHT_RULE_MARKER\n" + "b".repeat(12_000) + "\n");
+        }
+        return origRead2(f, ...rest);
+      };
+      let turn2 = 0;
+      h2.panel.replyFor = async () => ++turn2 === 1 ? {
+        content: "",
+        calls: [
+          { id: "rt1", name: "read_file", arguments: JSON.stringify({ path: "rule-tight/AGENTS.md" }) },
+          ...Array.from({ length: 4 }, (_, i) => ({ id: `rt${i + 2}`, name: "read_file", arguments: JSON.stringify({ path: `rule-tight/t${i + 2}.txt` }) })),
+        ],
+        finishReason: "tool_calls", usage: { prompt_tokens: 60, completion_tokens: 20 }, ms: 5,
+      } : { content: "Done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 70, completion_tokens: 5 }, ms: 5 };
+      const run2 = h2.panel.beginRun(h2.chat, { tools: child2 });
+      const exec2 = h2.panel.executeRun(run2, () => run2.engine.ask(h2.chat, "Read tight rule"));
+      const mid2 = await until(() => Array.from(run2.steps?.values() ?? []).filter((x) => x.status === "done").length === 4, 2000);
+      assert.ok(mid2, "P2-2: tight-budget siblings #2..#5 finished live");
+      gTight.resolve();
+      await exec2;
+      const msgs2 = h2.chat.messages.filter((m) => m.role === "tool");
+      // Either truncated and delivered on sibling #2's keep, OR delivered in full — never lost!
+      assert.equal(msgs2.some((m) => m.content.includes("TIGHT_RULE_MARKER")), true,
+        "P2-2: truncated self-read AGENTS.md never loses its instruction");
+    }
+
+    // 8. P2-4: Ignored-argument notice length is included in live settled sizing so call #6 stays held instead of flipping ✓ -> Not run.
+    {
+      const igDir = path.join(root, "ignored-len");
+      fs.mkdirSync(igDir, { recursive: true });
+      const sizes = [5, 30000, 30000, 30000, 18955, 20];
+      sizes.forEach((n, i) => fs.writeFileSync(path.join(igDir, `f${i + 1}.txt`), "x".repeat(n - 2)));
+      const { panel, chat, tools, posted } = makeHarness(root);
+      const child = tools.forChat(chat);
+      const hold1 = gate();
+      const origRead = child.readResolved.bind(child);
+      child.readResolved = async (f, ...rest) => {
+        if (f.shown.endsWith("f1.txt")) await hold1.promise;
+        return origRead(f, ...rest);
+      };
+      const c6Events = /** @type {any[]} */ ([]);
+      const origOnEvent = panel.onEvent.bind(panel);
+      panel.onEvent = (ev, r) => {
+        if (ev.id === "ig6" && (ev.type === "ran" || ev.type === "step-done")) c6Events.push(ev);
+        return origOnEvent(ev, r);
+      };
+      let turn = 0;
+      panel.replyFor = async () => ++turn === 1 ? {
+        content: "",
+        calls: sizes.map((_, i) => ({
+          id: `ig${i + 1}`,
+          name: "read_file",
+          arguments: JSON.stringify({ path: `ignored-len/f${i + 1}.txt`, start_line: 1, end_line: 1, ...(i === 1 ? { format: "raw" } : {}) }),
+        })),
+        finishReason: "tool_calls", usage: { prompt_tokens: 60, completion_tokens: 20 }, ms: 5,
+      } : { content: "Done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 70, completion_tokens: 5 }, ms: 5 };
+      const run = panel.beginRun(chat, { tools: child });
+      const exec = panel.executeRun(run, () => run.engine.ask(chat, "Ignored arg budget"));
+      const mid = await until(() => Array.from(run.steps?.values() ?? []).filter((x) => x.status === "done" || x.status === "held").length === 5, 2000);
+      assert.ok(mid, "P2-4: calls #2..#6 settled while #1 is held");
+      panel.sendStepOutput("ig6");
+      const leaked = posted.filter((m) => m.type === "stepOutput" && m.id === "ig6").some((m) => (m.output || "").length > 0);
+      assert.equal(leaked, false, "P2-4: held call #6 exposes zero output before resolution");
+      assert.equal(c6Events.some((e) => !e.uncertain), false, "P2-4: call #6 never emits premature green checkmark");
+      fs.writeFileSync(path.join(igDir, "f1.txt"), "x".repeat(1033));
+      hold1.resolve();
+      await exec;
+      const msgs = chat.messages.filter((m) => m.role === "tool");
+      assert.equal(msgs[5].meta.failed, true, "P2-4: call #6 truthfully settles as Not run from held");
     }
   }
 });
