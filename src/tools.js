@@ -1404,23 +1404,44 @@ class WorkspaceTools {
           diskBytes = raw;
           stable = true;
         }
+        /** After an open clean tab closes mid-read, require either a newly reopened tab or a confirmed fresh
+         * post-close disk read (1 bounded retry on transient error); never substitute a pre-close sample or fall
+         * through to the stale closed document buffer on persistent I/O failure. */
+        const readPostClose = async () => {
+          /** @type {any} */
+          let lastErr = null;
+          for (let tries = 0; tries < 2; tries++) {
+            try {
+              const bytes = await fs.promises.readFile(file.full, { signal });
+              if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+              const reopened = currentOpen();
+              if (reopened) return { reopened };
+              return { bytes };
+            } catch (error) {
+              if (error instanceof ToolError || signal?.aborted) throw new ToolError(RESULTS.stopped);
+              const reopened = currentOpen();
+              if (reopened) return { reopened };
+              lastErr = error;
+              const code = /** @type {any} */ (error)?.code;
+              if (code === "ENOENT" || code === "EISDIR" || code === "ENOTDIR") break;
+            }
+          }
+          if (lastErr?.code === "ENOENT") throw new ToolError(RESULTS.missing(file.shown));
+          if (lastErr?.code === "EISDIR") throw new ToolError(RESULTS.isFolder(file.shown));
+          throw new ToolError(`Couldn't read ${file.shown} after the editor closed.`);
+        };
         for (let attempt = 0; !stable && attempt < 3; attempt++) {
           const liveDoc = currentOpen();
           if (!liveDoc) {
-            // Tab closed before or during retry: read fresh bytes directly from disk while checking for a newly opened tab.
-            const sampled = await fs.promises.readFile(file.full, { signal }).catch(() => undefined);
-            if (signal?.aborted) throw new ToolError(RESULTS.stopped);
-            const reopened = currentOpen();
-            if (reopened) {
-              document = reopened;
+            const post = await readPostClose();
+            if (post.reopened) {
+              document = post.reopened;
               if (/** @type {any} */ (document).isDirty) break;
               continue;
             }
-            if (sampled !== undefined) {
-              diskBytes = sampled;
-              closedMidRead = true;
-              stable = true;
-            }
+            diskBytes = post.bytes;
+            closedMidRead = true;
+            stable = true;
             break;
           }
           document = liveDoc;
@@ -1430,22 +1451,15 @@ class WorkspaceTools {
           if (signal?.aborted) throw new ToolError(RESULTS.stopped);
           const afterDoc = currentOpen();
           if (!afterDoc) {
-            // Tab closed during the awaited disk read: take a fresh post-close sample (checking for a newly opened tab)
-            // instead of falling back to the stale closed document buffer.
-            const freshAfterClose = await fs.promises.readFile(file.full, { signal }).catch(() => undefined);
-            if (signal?.aborted) throw new ToolError(RESULTS.stopped);
-            const reopened = currentOpen();
-            if (reopened) {
-              document = reopened;
+            const post = await readPostClose();
+            if (post.reopened) {
+              document = post.reopened;
               if (/** @type {any} */ (document).isDirty) break;
               continue;
             }
-            const bytes = freshAfterClose !== undefined ? freshAfterClose : sampled;
-            if (bytes !== undefined) {
-              diskBytes = bytes;
-              closedMidRead = true;
-              stable = true;
-            }
+            diskBytes = post.bytes;
+            closedMidRead = true;
+            stable = true;
             break;
           }
           document = afterDoc;
@@ -1722,21 +1736,29 @@ class WorkspaceTools {
   }
 
   /** Commit deferred subfolder rules onto a settled parallel call strictly in request order inside Engine._batch.
-   * `delivered: false` (batchLimit overflow) still attaches ancestor `pendingRules` into `keep`, but never marks
-   * `selfRuleKey` as seen because the file's own content was discarded without being sent to the model.
-   * @param {any} chat @param {any} result @param {{delivered?: boolean}} [options] */
-  commitPendingRules(chat, result, { delivered = true } = {}) {
+   * `delivered: false` (batchLimit overflow or budget truncation) still attaches ancestor `pendingRules` into `keep`,
+   * never marks `selfRuleKey` as seen, and records `selfRuleKey` in `staleRuleKeys` so later siblings in the same
+   * batch drop any pre-growth pending snapshot for that rule file instead of marking obsolete text seen.
+   * @param {any} chat @param {any} result @param {{delivered?: boolean, staleRuleKeys?: Set<string>}} [options] */
+  commitPendingRules(chat, result, { delivered = true, staleRuleKeys = undefined } = {}) {
     if (!chat || !result) return;
     if (result.selfRuleKey) {
       if (delivered) {
         chat.agentsSeen = Array.isArray(chat.agentsSeen) ? chat.agentsSeen : [];
         if (!chat.agentsSeen.includes(result.selfRuleKey)) chat.agentsSeen.push(result.selfRuleKey);
+      } else {
+        staleRuleKeys?.add(result.selfRuleKey);
       }
       delete result.selfRuleKey;
     }
     if (Array.isArray(result.pendingRules) && result.pendingRules.length) {
-      const { notes } = giveRules(result.pendingRules, chat, result.pendingRulesMax);
-      if (notes) result.keep = [result.keep, notes].filter(Boolean).join("\n\n");
+      const usable = staleRuleKeys?.size
+        ? result.pendingRules.filter((/** @type {any} */ r) => !staleRuleKeys.has(r.key))
+        : result.pendingRules;
+      if (usable.length) {
+        const { notes } = giveRules(usable, chat, result.pendingRulesMax);
+        if (notes) result.keep = [result.keep, notes].filter(Boolean).join("\n\n");
+      }
       delete result.pendingRules;
       delete result.pendingRulesMax;
     }

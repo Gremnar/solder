@@ -975,7 +975,7 @@ test("P2-1/P2-2/P3-3 regressions: genuine 30k overflow holds #5..#8, overflowed 
       const gDir = path.join(root, "grow");
       fs.mkdirSync(gDir, { recursive: true });
       for (let i = 1; i <= 8; i++) fs.writeFileSync(path.join(gDir, `g${i}.txt`), i === 4 ? bigBody : "tiny\n");
-      const { panel, chat, tools } = makeHarness(root);
+      const { panel, chat, tools, posted } = makeHarness(root);
       const childTools = tools.forChat(chat);
       const gates = [1, 2, 3].map(() => gate());
       const origRead = childTools.readResolved.bind(childTools);
@@ -994,10 +994,11 @@ test("P2-1/P2-2/P3-3 regressions: genuine 30k overflow holds #5..#8, overflowed 
       const run = panel.beginRun(chat, { tools: childTools });
       const exec = panel.executeRun(run, () => run.engine.ask(chat, "Grow test"));
       const settledMid = await until(() => {
-        const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+        const lastState = [...posted].reverse().find((m) => m.type === "state" && Array.isArray(m.chat?.items));
+        const steps = (lastState?.chat?.items || []).filter((/** @type {any} */ i) => i.kind === "step");
         return steps.length === 8 && steps.slice(3).every((/** @type {any} */ s) => !s.pending && !s.failed) ? steps : null;
       });
-      assert.ok(settledMid, "P2-3: g4..g8 actually posted as settled before growing g1..g3");
+      assert.ok(settledMid, "P2-3: posted state message actually showed g4..g8 settled before growing g1..g3");
       // Grow g1..g3 to 30 KB AFTER g4..g8 already received live checkmarks!
       for (const i of [1, 2, 3]) fs.writeFileSync(path.join(gDir, `g${i}.txt`), bigBody);
       for (const g of gates) g.resolve();
@@ -1125,21 +1126,22 @@ test("P2-1/P2-2/P3-3 regressions: genuine 30k overflow holds #5..#8, overflowed 
       const msgs = chat.messages.filter((m) => m.role === "tool");
       assert.match(msgs[0].content, /CRITICAL_MIDDLE_RULE/, "P2-2: grown AGENTS.md uses spare batch room without truncation");
 
-      // Tight-budget case where grown AGENTS.md MUST be truncated -> selfRuleKey is NOT marked seen!
+      // Tight-budget case with many short lines where grown AGENTS.md hits a real batch-budget cut:
+      // selfRuleKey is NOT marked seen, later siblings drop their stale OLD_RULE snapshot, and the next read gets fresh content.
       const tDir = path.join(root, "rule-tight");
       fs.mkdirSync(tDir, { recursive: true });
       const tightRule = path.join(tDir, "AGENTS.md");
-      fs.writeFileSync(tightRule, "TINY\n");
-      for (let i = 2; i <= 5; i++) fs.writeFileSync(path.join(tDir, `t${i}.txt`), i <= 4 ? bigBody : "small\n");
+      fs.writeFileSync(tightRule, "OLD_STALE_RULE\n");
+      const tightSizes = [30000, 30000, 30000, 18000, 20];
+      tightSizes.forEach((n, i) => fs.writeFileSync(path.join(tDir, `t${i + 2}.txt`), "x".repeat(n - 2)));
+      fs.writeFileSync(path.join(tDir, "extra.txt"), "follow\n");
       const h2 = makeHarness(root);
       const child2 = h2.tools.forChat(h2.chat);
-      const gTight = gate();
+      const gTight = gate(), gStart = gate();
       const origRead2 = child2.readResolved.bind(child2);
       child2.readResolved = async (f, ...rest) => {
-        if (f.shown.endsWith("AGENTS.md")) {
-          await gTight.promise;
-          fs.writeFileSync(tightRule, "a".repeat(25_000) + "\nTIGHT_RULE_MARKER\n" + "b".repeat(12_000) + "\n");
-        }
+        if (f.shown.endsWith("AGENTS.md")) { gStart.resolve(); await gTight.promise; }
+        else await gStart.promise;
         return origRead2(f, ...rest);
       };
       let turn2 = 0;
@@ -1147,20 +1149,24 @@ test("P2-1/P2-2/P3-3 regressions: genuine 30k overflow holds #5..#8, overflowed 
         content: "",
         calls: [
           { id: "rt1", name: "read_file", arguments: JSON.stringify({ path: "rule-tight/AGENTS.md" }) },
-          ...Array.from({ length: 4 }, (_, i) => ({ id: `rt${i + 2}`, name: "read_file", arguments: JSON.stringify({ path: `rule-tight/t${i + 2}.txt` }) })),
+          ...tightSizes.map((_, i) => ({ id: `rt${i + 2}`, name: "read_file", arguments: JSON.stringify({ path: `rule-tight/t${i + 2}.txt`, start_line: 1, end_line: 1 }) })),
         ],
         finishReason: "tool_calls", usage: { prompt_tokens: 60, completion_tokens: 20 }, ms: 5,
       } : { content: "Done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 70, completion_tokens: 5 }, ms: 5 };
       const run2 = h2.panel.beginRun(h2.chat, { tools: child2 });
       const exec2 = h2.panel.executeRun(run2, () => run2.engine.ask(h2.chat, "Read tight rule"));
-      const mid2 = await until(() => Array.from(run2.steps?.values() ?? []).filter((x) => x.status === "done").length === 4, 2000);
-      assert.ok(mid2, "P2-2: tight-budget siblings #2..#5 finished live");
+      const mid2 = await until(() => Array.from(run2.steps?.values() ?? []).filter((x) => x.status === "done").length === 5, 2000);
+      assert.ok(mid2, "P2-2: tight-budget siblings #2..#6 finished live before growth");
+      fs.writeFileSync(tightRule, "123456789\n".repeat(120) + "TIGHT_RULE_MARKER\n" + "123456789\n".repeat(120));
       gTight.resolve();
       await exec2;
       const msgs2 = h2.chat.messages.filter((m) => m.role === "tool");
-      // Either truncated and delivered on sibling #2's keep, OR delivered in full — never lost!
-      assert.equal(msgs2.some((m) => m.content.includes("TIGHT_RULE_MARKER")), true,
-        "P2-2: truncated self-read AGENTS.md never loses its instruction");
+      assert.match(msgs2[0].content, /left out here/, "P2-2: call #1 actually hit a batch-budget cut");
+      assert.equal(msgs2.some((m) => m.content.includes("OLD_STALE_RULE")), false,
+        "P2-1: siblings drop stale pre-growth AGENTS.md snapshot after truncated explicit read");
+      assert.equal((h2.chat.agentsSeen || []).length, 0, "P2-1: truncated explicit rule read leaves agentsSeen empty");
+      const followRule = await child2.run("read_file", { path: "rule-tight/extra.txt" }, { chat: h2.chat, signal: new AbortController().signal });
+      assert.match(String(followRule.keep || ""), /TIGHT_RULE_MARKER/, "P2-1: subsequent read delivers fresh AGENTS.md content");
     }
 
     // 8. P2-4: Ignored-argument notice length is included in live settled sizing so call #6 stays held instead of flipping ✓ -> Not run.

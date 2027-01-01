@@ -290,7 +290,7 @@ function createSubagentTools(baseTools, opts) {
   return {
     needsApproval: () => null,
     settleEdits: (/** @type {string} */ group) => baseTools.settleEdits ? baseTools.settleEdits(group) : [],
-    commitPendingRules: (/** @type {any} */ chat, /** @type {any} */ result, /** @type {{delivered?: boolean} | undefined} */ options = undefined) => {
+    commitPendingRules: (/** @type {any} */ chat, /** @type {any} */ result, /** @type {{delivered?: boolean, staleRuleKeys?: Set<string>} | undefined} */ options = undefined) => {
       baseTools.commitPendingRules?.(chat, result, options);
     },
     shown: (/** @type {string} */ full) => baseTools.shown ? baseTools.shown(full) : path.basename(full),

@@ -1060,27 +1060,51 @@ test("P1/P2 safety regressions: replaced pinned folder, warm mapped plainAnchor,
       }
     }
 
-    // P2-3: Closing a clean 300 KB tab mid-read switches cleanly to fresh disk bytes (never returning closed buffer).
-    {
-      const f = path.join(ws, "close-mid-read.ps1");
+    // P2-3 / P2-2: Closing a clean 300 KB tab mid-read requires a confirmed fresh post-close read (1 bounded retry)
+    // or a newly reopened tab; persistent post-close EIO fails cleanly instead of returning the stale closed buffer.
+    for (const mode of ["healthy", "onePostEIO", "persistentPostEIO", "reopenDirty"]) {
+      const f = path.join(ws, `close-mid-${mode}.ps1`);
       const before = "before " + "x".repeat(300_000);
       fs.writeFileSync(f, before);
       docs.length = 0;
       const doc = await vscodeApi.workspace.openTextDocument(vscodeApi.Uri.file(f));
       const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
       const origPRead = fs.promises.readFile;
+      let reads = 0;
       t.mock.method(fs.promises, "readFile", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
-        if (path.resolve(String(p)).toLowerCase() === path.resolve(f).toLowerCase() && !doc.isClosed) {
+        if (path.resolve(String(p)).toLowerCase() !== path.resolve(f).toLowerCase()) return origPRead.call(fs.promises, p, ...rest);
+        reads++;
+        if (reads === 1) {
+          const bytes = await origPRead.call(fs.promises, p, ...rest);
           doc.isClosed = true;
           docs.length = 0;
           fs.writeFileSync(f, "latest saved after close\n");
+          return bytes;
+        }
+        if (mode === "onePostEIO" && reads === 2) throw Object.assign(new Error("EIO"), { code: "EIO" });
+        if (mode === "persistentPostEIO") throw Object.assign(new Error("EIO"), { code: "EIO" });
+        if (mode === "reopenDirty") {
+          docs.push({
+            uri: vscodeApi.Uri.file(f), version: 3, isDirty: true, isClosed: false,
+            getText: () => "reopened dirty text\n", lineCount: 1, lineAt: () => ({ text: "reopened dirty text" }),
+          });
         }
         return origPRead.call(fs.promises, p, ...rest);
       });
       try {
-        const res = await baseTools.readFile({ path: "close-mid-read.ps1", start_line: 1, end_line: 2 }, Engine.newChat());
-        assert.match(res.output, /latest saved after close/, "P2-3: closed tab mid-read returns fresh disk bytes");
-        assert.ok(!res.output.includes("before "), "P2-3: never returns stale closed buffer");
+        if (mode === "persistentPostEIO") {
+          await assert.rejects(
+            () => baseTools.readFile({ path: `close-mid-${mode}.ps1`, start_line: 1, end_line: 2 }, Engine.newChat()),
+            /Couldn't read/,
+            "P2-2: persistent post-close EIO fails cleanly instead of returning stale closed buffer"
+          );
+          assert.equal(reads, 3, "P2-2: performed initial read + 1 post-close attempt + 1 bounded retry");
+        } else {
+          const res = await baseTools.readFile({ path: `close-mid-${mode}.ps1`, start_line: 1, end_line: 2 }, Engine.newChat());
+          const expected = mode === "reopenDirty" ? /reopened dirty text/ : /latest saved after close/;
+          assert.match(res.output, expected, `P2-2 (${mode}): returns fresh content`);
+          assert.ok(!res.output.includes("before "), `P2-2 (${mode}): never returns stale closed buffer`);
+        }
       } finally {
         t.mock.restoreAll();
       }

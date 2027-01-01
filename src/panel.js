@@ -1095,7 +1095,7 @@ class SolderPanel {
             }),
             runTool: (/** @type {string} */ n, /** @type {any} */ a, /** @type {any} */ c) => subTools.run(n, a, c),
             settleEdits: (/** @type {string} */ group) => subTools.settleEdits(group),
-            commitRules: (/** @type {any} */ c, /** @type {any} */ result, /** @type {{delivered?: boolean} | undefined} */ options = undefined) => {
+            commitRules: (/** @type {any} */ c, /** @type {any} */ result, /** @type {{delivered?: boolean, staleRuleKeys?: Set<string>} | undefined} */ options = undefined) => {
               subTools.commitPendingRules?.(c, result, options);
             },
             needsApproval: () => null,
@@ -1497,7 +1497,7 @@ class SolderPanel {
           || (dispatchResolved.get(args)?.name === "read_file" ? dispatchResolved.get(args).file : undefined);
         return tools.readUpperBound(file, args, maxStepChars);
       },
-      commitRules: (/** @type {any} */ chat, /** @type {any} */ result, /** @type {{delivered?: boolean} | undefined} */ options = undefined) => {
+      commitRules: (/** @type {any} */ chat, /** @type {any} */ result, /** @type {{delivered?: boolean, staleRuleKeys?: Set<string>} | undefined} */ options = undefined) => {
         tools.commitPendingRules?.(chat, result, options);
       },
       brain: this.brainService?.engineAdapter(),

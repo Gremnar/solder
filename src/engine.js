@@ -170,7 +170,7 @@ function estimate(text) {
  *   needsApprovalAsync?(name: string, args: any): Promise<string | null> | undefined,
  *   prepareReads?(candidates?: any[], signal?: AbortSignal): Promise<(start: () => Promise<ToolResult>) => Promise<ToolResult>>,
  *   readUpperBound?(name: string, args: any, maxStepChars: number): number | undefined,
- *   commitRules?(chat: Chat, result: ToolResult, options?: {delivered?: boolean}): void,
+ *   commitRules?(chat: Chat, result: ToolResult, options?: {delivered?: boolean, staleRuleKeys?: Set<string>}): void,
  *   brain?: any,
  *   save(chat: Chat): Promise<void>,
  *   inspectChanges?(changes: any[], signal: AbortSignal): Promise<{content: string, image: any} | null>,
@@ -1246,6 +1246,9 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       return { fit, output: fitted, after: promoteHeld };
     };
     const canDeferRules = calls.length > 1 && typeof this.host.commitRules === "function";
+    /** Rule keys whose explicit read in this batch was truncated or discarded, so later siblings drop stale pre-growth snapshots.
+     * @type {Set<string>} */
+    const staleRuleKeys = new Set();
     const isEditDelegate = (/** @type {number} */ at) => calls[at].function.name === "delegate" && delegateMode(parsedAll[at].args) === "edit";
     const proposing = calls.some((c) => c.function.name === "delegate");
     const coordinated = proposing && chat.messages[taskStart(chat)]?.meta?.coordinated;
@@ -1413,7 +1416,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           seen.add(fingerprint(name, parsed.args));
           const pre = await /** @type {Promise<any>} */ (ahead.get(index));
           if (pre?._deferToTurn || skip === TEXTS.notRun) {
-            if (pre && !pre._deferToTurn) this.host.commitRules?.(chat, pre, { delivered: false });
+            if (pre && !pre._deferToTurn) this.host.commitRules?.(chat, pre, { delivered: false, staleRuleKeys });
             result = { output: skip, summary: "Not run: " + label, failed: true };
           } else {
             result = pre;
@@ -1511,7 +1514,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           // self-read AGENTS.md as delivered; only ancestor rules attached via `keep` survive on the "Not run" message.
           const rawAhead = ahead.has(index) ? await ahead.get(index) : null;
           const aheadRes = /** @type {any} */ (rawAhead)?._deferToTurn ? null : rawAhead;
-          if (aheadRes) this.host.commitRules?.(chat, aheadRes, { delivered: false });
+          if (aheadRes) this.host.commitRules?.(chat, aheadRes, { delivered: false, staleRuleKeys });
           const kept = aheadRes?.keep;
           result = { output: TEXTS.notRunFull, summary: "Not run: " + label, failed: true, ...(kept ? { keep: kept } : {}) };
         } else if (!isReadOnlyCall(name, parsed.args) && name !== "delegate" && standInArgument(parsed.args)) {
@@ -1620,7 +1623,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         // if its body was truncated by resultCap or batch-budget capping so the next read still delivers the rule.
         if (!result.failed && !signal.aborted) {
           const truncated = output !== result.output;
-          this.host.commitRules?.(chat, result, { delivered: !truncated });
+          this.host.commitRules?.(chat, result, { delivered: !truncated, staleRuleKeys });
         }
         // Keep the full 24k excerpt for a single run call, but enforce batchLimit across multiple run calls in one reply
         // while preserving exit status and never telling the model to re-run an already executed command.

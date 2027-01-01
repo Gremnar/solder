@@ -394,7 +394,8 @@ test("Docs settings keep the model test and usage independent of document indexi
 test("model button keeps Assist in a separate non-truncating tag, and urgent approvals/errors flush word fade-in immediately", () => {
   const session = panelSession();
   const { elements, makeEl, posted, doc, sandbox, source, revealTimers, baseState, onMessage, clickDocument, clickSend } = session;
-  onMessage({ data: baseState() });
+  const baseUser = { kind: "user", key: "u1", text: "Inspect", chips: [] };
+  onMessage({ data: baseState({ chat: { id: "c1", title: "Test", itemsKey: "u1-start", items: [baseUser] } }) });
   assert.equal(elements.get("model-name").textContent, "Long Model Name");
   assert.equal(elements.get("model-tag").textContent, "Assist");
   assert.equal(elements.get("model-tag").classList.contains("hidden"), false);
@@ -403,21 +404,25 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   onMessage({ data: { type: "live", text: "Working on your request right now." } });
   assert.ok(revealTimers.size > 0, "fade-in timer is running");
 
-  // Non-urgent state update defers while reveal.timer is active.
-  onMessage({ data: baseState({ assist: false, model: "model-a-tools", live: "Working on your request right now." }) });
-  assert.equal(elements.get("model-tag").textContent, "Assist", "non-urgent state deferred behind fade-in");
+  // Non-urgent state update with the SAME user key and no trailing step stays deferred while reveal.timer is active.
+  onMessage({ data: baseState({
+    assist: false, model: "model-a-tools", busy: true, live: "",
+    chat: { id: "c1", title: "Test", itemsKey: "u1-answer-only", items: [baseUser, { kind: "answer", key: "a1", text: "Working on your request right now." }] },
+  }) });
+  assert.equal(elements.get("model-tag").textContent, "Assist", "non-urgent same-user state without trailing step stays deferred behind fade-in");
+  assert.ok(revealTimers.size > 0, "fade-in timer remains active without trailing step");
 
-  // Once streamed prose commits and live tool steps start (busy, non-finishing, live empty, trailing step), flush reveal immediately.
+  // Same user key ("u1") + busy non-finishing + live empty + trailing step isolates the live-step reveal flush.
   onMessage({ data: baseState({
     busy: true, live: "",
     chat: { id: "c1", title: "Test", itemsKey: "assist-steps", items: [
-      { kind: "user", key: "u1", text: "Inspect", chips: [] },
+      baseUser,
       { kind: "answer", key: "a1", text: "Inspecting project files." },
       { kind: "step", id: "s1", label: "find_files *.js", running: true, pending: true },
       { kind: "step", id: "s2", label: "read_file a.js", summary: "Read a.js · 2 lines", pending: false },
     ] },
   }) });
-  assert.equal(revealTimers.size, 0, "fade-in timer flushed immediately when live tool steps arrive");
+  assert.equal(revealTimers.size, 0, "fade-in timer flushed immediately when live tool steps arrive with same user key");
 
   // Restart streaming fade-in and verify urgent approval card flushes it immediately.
   onMessage({ data: { type: "live", text: "Checking one more detail now." } });
