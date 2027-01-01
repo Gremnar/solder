@@ -3001,9 +3001,20 @@ test("0.13.2 B4/B5/B6/QW2/QW4: SMB sameEditorPath, collisionStamp, sameBound, re
         }
         return st;
       };
+      const origPStat = fs.promises.stat.bind(fs.promises);
+      const origPLstat = fs.promises.lstat.bind(fs.promises);
+      const patchStatAsync = (/** @type {any} */ origFn) => async (/** @type {any} */ p, /** @type {any} */ opts) => {
+        const st = await origFn(p, opts);
+        if (st && typeof st.ino === "bigint" && st.isDirectory() && classifyTop(p) === "inside") {
+          if (idMode === "zeroIno") { st.ino = 0n; st.birthtimeNs += BigInt(Number(++dirTick) * 1000); }
+        }
+        return st;
+      };
       if (idMode !== "stable") {
         t.mock.method(fs, "statSync", patchStat(origStat));
         t.mock.method(fs, "lstatSync", patchStat(origLstat));
+        t.mock.method(fs.promises, "stat", patchStatAsync(origPStat));
+        t.mock.method(fs.promises, "lstat", patchStatAsync(origPLstat));
       }
       t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => {
         const kind = classifyTop(p);

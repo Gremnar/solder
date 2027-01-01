@@ -1099,18 +1099,20 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const ahead = new Map();
     let currentIndex = 0;
     const maxStepChars = resultCap + 256;
-    const readEstimateCap = Math.min(maxStepChars, 25_000, Math.floor(batchLimit / 4.4));
     /** @type {Map<number, number>} */
     const resolvedChars = new Map();
     /** @type {Map<number, {id: string, name: string, result: ToolResult}>} */
     const heldDone = new Map();
-    /** Realistic worst-case char estimate for an unresolved earlier sibling so 8-call parallel reads don't stall at call #4. @param {number} j */
+    /** Mathematically safe upper bound for an unresolved earlier sibling using known leaf file size when available,
+     * falling back to full `maxStepChars` so genuine batch overflow never emits premature green checkmarks. @param {number} j */
     const unknownEstimate = (j) => {
-      if (calls[j].function.name === "read_file") {
-        const a = parsedAll[j].args;
-        const s = Number(a?.start_line), e = Number(a?.end_line);
-        if (s > 0 && e >= s) return Math.min(readEstimateCap, (e - s + 1) * 160 + 256);
-        return readEstimateCap;
+      const callName = calls[j].function.name;
+      const ignoredLen = parsedAll[j].ignored?.length ? 2 + TEXTS.ignored(callName, parsedAll[j].ignored).length : 0;
+      if (callName === "read_file" && this.host.readUpperBound) {
+        const bound = this.host.readUpperBound(callName, parsedAll[j].args, maxStepChars);
+        if (typeof bound === "number" && Number.isFinite(bound) && bound >= 0) {
+          return Math.min(maxStepChars, bound + ignoredLen);
+        }
       }
       return maxStepChars;
     };
@@ -1276,7 +1278,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         prints.add(print);
         // together just checked this read, synchronously. Admission still
         // rechecks the path, including after any approval wait.
-        const work = this._runOne(chat, calls[at].id, calls[at].function.name, parsedAll[at].args, labelOf(calls[at].function.name, parsedAll[at].args), signal, undefined, checkpoint(at), assignment(at), null, settledAt(at));
+        const work = this._runOne(chat, calls[at].id, calls[at].function.name, parsedAll[at].args, labelOf(calls[at].function.name, parsedAll[at].args), signal, undefined, checkpoint(at), assignment(at), null, settledAt(at), calls.length > 1);
         work.catch(() => {}); // awaited in its turn; never an unhandled rejection if that turn doesn't come
         ahead.set(at, work);
         running++;
@@ -1396,10 +1398,10 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           skip = TEXTS.notRunSteered;
           result = { output: skip, summary: "Not run: " + label, failed: true };
         } else if (name !== "delegate" && isReadOnlyCall(name, parsed.args) && batchChars >= batchLimit) {
-          // One started beside the others before the limit was reached: its output isn't sent, but what came with it to
-          // keep (a folder's instructions, given once) still is.
+          // One started beside the others before the limit was reached: its output isn't sent, so never mark a
+          // self-read AGENTS.md as delivered; only ancestor rules attached via `keep` survive on the "Not run" message.
           const aheadRes = ahead.has(index) ? await ahead.get(index) : null;
-          if (aheadRes) this.host.commitRules?.(chat, aheadRes);
+          if (aheadRes) this.host.commitRules?.(chat, aheadRes, { delivered: false });
           const kept = aheadRes?.keep;
           result = { output: TEXTS.notRunFull, summary: "Not run: " + label, failed: true, ...(kept ? { keep: kept } : {}) };
         } else if (!isReadOnlyCall(name, parsed.args) && name !== "delegate" && standInArgument(parsed.args)) {
@@ -1444,7 +1446,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
           if (name === "delegate") attemptedWorker = true;
           const start = () => {
             const readReason = !started && name === "read_file" ? this.host.needsApproval(name, parsed.args) : undefined;
-            const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index), readReason, settledAt(index));
+            const work = started ?? this._runOne(chat, call.id, name, parsed.args, label, signal, GROUPED.has(name) ? { group, more } : undefined, checkpoint(index), assignment(index), readReason, settledAt(index), calls.length > 1);
             ahead.set(index, work);
             work.catch(() => {});
             if (started || (readReason !== undefined ? !readReason : together(index))) startAhead(index);
@@ -1487,7 +1489,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         if (ahead.has(index) && parsed.ignored?.length) result = { ...result, output: result.output + "\n\n" + TEXTS.ignored(name, parsed.ignored) };
         // `keep` (a folder's AGENTS.md, your note) isn't tool output: it survives the result being cut.
         reconcile(index, result);
-        if (!result.failed && !signal.aborted) this.host.commitRules?.(chat, result);
+        if (!result.failed && !signal.aborted) this.host.commitRules?.(chat, result, { delivered: true });
         if (isEditDelegate(index) && decision !== "duplicate" && !signal.aborted) {
           dependencies.editor(parsed.args.paths, result);
         }
@@ -2080,7 +2082,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     /** @type {(change: any, snapshot?: {before:string, after:string}) => Promise<void>} */ onChange,
     /** @type {(import("./coordination.js").Scope & {model:string}) | undefined} */ exactScope = undefined,
     /** @type {string | null | undefined} */ readReason = undefined,
-    /** @type {((result: ToolResult) => {fit: boolean, after?: () => void}) | undefined} */ onSettled = undefined) {
+    /** @type {((result: ToolResult) => {fit: boolean, after?: () => void}) | undefined} */ onSettled = undefined,
+    /** @type {boolean} */ deferRules = false) {
     const reason = name === "read_file" && readReason !== undefined ? readReason : this.host.needsApproval(name, args);
     const stamp = reason || name === "move_item" || name === "remove_item" ? this.host.approvalStamp?.(name, args) : undefined;
     let note = "";
@@ -2111,6 +2114,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     let result;
     try {
       const work = this.host.runTool(name, args, { chat, signal, callId: id, edit, reason, stamp, waitedApproval: !!reason, onChange, exactScope,
+        ...(deferRules && isReadOnlyCall(name, args) ? { deferRules: true } : {}),
         mayStart: () => !this.steers.length });
       // Stop ends the wait for a read-only call at once; mutating calls (including edit subagents) finish unwinding so Undo keeps every backup.
       result = name !== "delegate" && isReadOnlyCall(name, args) ? await untilStopped(work, signal) : await work;

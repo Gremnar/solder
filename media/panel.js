@@ -414,6 +414,9 @@
       if (age < ENTER_MS) {
         el.classList.add("enter");
         if (age >= 1) el.style.setProperty("--age", `-${Math.round(age)}ms`);
+      } else {
+        el.classList.remove?.("enter");
+        el.style.removeProperty?.("--age");
       }
     }
     for (const key of [...born.keys()]) if (!present.has(key)) born.delete(key);
@@ -2444,7 +2447,7 @@
     // the head's key changes as the step finishes (or is undone), so its mark pops and draws once
     const settled = item.pending ? "" : ` data-enter="d:${escape(item.id)}${item.failed ? ":failed" : ""}${item.undone ? ":undone" : ""}"`;
     // only the label part toggles the output (a button, when there's output); Review and Undo sit beside it
-    const said = item.pending ? (item.running ? "Running: " : "Waiting: ") : failed ? "Failed: " : "";
+    const said = item.pending ? (item.running ? "Running: " : item.held ? "Finished, waiting for earlier steps: " : "Waiting: ") : failed ? "Failed: " : "";
     const inner = `<span class="mark">${mark}</span>${said ? `<span class="sr-only">${said}</span>` : ""}<span class="label" title="${escape(label)}">${stepLabel(item, label)}</span>` +
       `${hasOut ? ICONS.more : ""}${time}`;
     const toggle = hasOut ? `<button class="step-toggle" data-step="${escape(item.id)}" aria-expanded="${shown}">${inner}</button>` : `<span class="step-toggle">${inner}</span>`;
@@ -2500,6 +2503,8 @@
   let renderedAskKey = "";
   let renderedAskChat = "";
   let renderedAskIndex = 0;
+  let renderedAskTotal = 0;
+  let askSeqHadFocus = false;
   let askStoppedKey = "";
   /** @type {any} */
   let activeAskCard = null;
@@ -2605,15 +2610,33 @@
     }
 
     if (!card || (askStoppedKey && askStoppedKey === key)) {
+      const midSequenceGap = !card && !askStoppedKey && !!state?.busy
+        && renderedAskChat === (state?.chat?.id || "")
+        && renderedAskTotal > 1 && renderedAskIndex > 0 && renderedAskIndex < renderedAskTotal;
       if (renderedAskKey || !dock.classList.contains("hidden")) {
         const hadFocus = dock.contains(document.activeElement);
         dock.classList.add("hidden");
         dock.textContent = "";
         renderedAskKey = "";
+        activeAskCard = null;
+        if (midSequenceGap) {
+          // Preserve multi-question sequence state across the transient empty approvals frame between cards.
+          if (hadFocus) askSeqHadFocus = true;
+        } else {
+          renderedAskChat = "";
+          renderedAskIndex = 0;
+          renderedAskTotal = 0;
+          const restoreFocus = hadFocus || askSeqHadFocus;
+          askSeqHadFocus = false;
+          if (restoreFocus && input && typeof input.focus === "function") input.focus();
+        }
+      } else if (!midSequenceGap && (renderedAskIndex > 0 || askSeqHadFocus)) {
+        const restoreFocus = askSeqHadFocus;
         renderedAskChat = "";
         renderedAskIndex = 0;
-        activeAskCard = null;
-        if (hadFocus && input && typeof input.focus === "function") input.focus();
+        renderedAskTotal = 0;
+        askSeqHadFocus = false;
+        if (restoreFocus && input && typeof input.focus === "function") input.focus();
       }
       if (!card) askStoppedKey = "";
       return;
@@ -2626,13 +2649,15 @@
       return;
     }
 
-    const hadFocusInDock = dock.contains(document.activeElement);
+    const hadFocusInDock = dock.contains(document.activeElement) || (renderedAskChat === chatId && askSeqHadFocus);
     const total = Number(card.total) || 1;
     const idxNow = Number(card.index) || 1;
     const advancing = renderedAskChat === chatId && renderedAskIndex > 0 && idxNow > renderedAskIndex;
     renderedAskKey = key;
     renderedAskChat = chatId;
     renderedAskIndex = idxNow;
+    renderedAskTotal = total;
+    askSeqHadFocus = false;
     activeAskCard = card;
     askStoppedKey = "";
 
@@ -2784,6 +2809,10 @@
     stopBtn.addEventListener("click", () => {
       askStoppedKey = key;
       renderedAskKey = "";
+      renderedAskChat = "";
+      renderedAskIndex = 0;
+      renderedAskTotal = 0;
+      askSeqHadFocus = false;
       activeAskCard = null;
       askDrafts.delete(key);
       dock.classList.add("hidden");

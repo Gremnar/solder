@@ -1797,15 +1797,15 @@ test("UI animation polish: keyed .step DOM patching preserves running spinners, 
   const { entrances, bornInTranscript } = new Function(`${entSrc.replace(/\n  function replay\($/, "")}\nreturn { entrances, bornInTranscript };`)();
   const fakeEls = Array.from({ length: 6 }, (_, i) => {
     const added = new Set();
-    return { dataset: { enter: `i:s${i}` }, classList: { add: (/** @type {string} */ c) => added.add(c) }, style: { setProperty() {} }, added };
+    return { dataset: { enter: `i:s${i}` }, classList: { add: (/** @type {string} */ c) => added.add(c), remove: (/** @type {string} */ c) => added.delete(c) }, style: { setProperty() {}, removeProperty() {} }, added };
   });
   const doneAdded = new Set();
-  fakeEls.push({ dataset: { enter: "d:s5" }, classList: { add: (/** @type {string} */ c) => doneAdded.add(c) }, style: { setProperty() {} }, added: doneAdded });
+  fakeEls.push({ dataset: { enter: "d:s5" }, classList: { add: (/** @type {string} */ c) => doneAdded.add(c), remove: (/** @type {string} */ c) => doneAdded.delete(c) }, style: { setProperty() {}, removeProperty() {} }, added: doneAdded });
   entrances({ querySelectorAll: () => fakeEls }, bornInTranscript, false);
   assert.equal(fakeEls[0].added.has("enter"), false, "bulk fresh>4 i: rows stay quiet");
   assert.equal(doneAdded.has("enter"), true, "d: checkmark pop/draw still animates even when fresh > 4");
 
-  // 4. CSS polish checks: no blur in fadeIn, FADE_MS <= 450, consolidated single prefers-reduced-motion block, .status.fail.enter, .ask-card entrance.
+  // 4. CSS polish checks: no blur in fadeIn, FADE_MS <= 450, consolidated single prefers-reduced-motion block, .status.fail.enter, .ask-card entrance, scrollable pre.out.
   assert.doesNotMatch(css, /@keyframes fadeIn[\s\S]*?filter:\s*blur/, "streaming fadeIn has no blur filter");
   assert.match(js, /const FADE_MS = 380;/);
   assert.equal((css.match(/@media \(prefers-reduced-motion: reduce\)/g) || []).length, 1, "single consolidated prefers-reduced-motion block");
@@ -1813,4 +1813,15 @@ test("UI animation polish: keyed .step DOM patching preserves running spinners, 
   assert.match(css, /\.ask-card\s*\{[^}]*animation:\s*rise/);
   assert.match(css, /\.ask-card\.advancing\s*\{[^}]*animation:\s*fromRight/);
   assert.doesNotMatch(css, /#transcript > :is\([^)]*\.steps/, "active .steps excluded from content-visibility: auto");
+  assert.doesNotMatch(css, /\.out-wrap\.enter\s*>\s*pre\.out\s*\{[^}]*overflow:\s*hidden/, "P2-4: expanded pre.out never gets overflow: hidden");
+  assert.match(css, /\.step \.out-wrap\s*>\s*pre\.out\s*\{[^}]*overflow:\s*auto/, "P2-4: expanded pre.out keeps overflow: auto");
+
+  // 5. P3-2: held step exposes distinct accessible label rather than "Waiting:".
+  const heldSrHtml = s.step({ kind: "step", id: "h1", name: "read_file", label: "read_file big.txt", pending: true, running: false, held: true });
+  assert.match(heldSrHtml, /class="step held"/);
+  assert.match(heldSrHtml, /Finished, waiting for earlier steps: /);
+
+  // 6. P3-1: multi-question #ask-dock preserves sequence state across transient empty approvals frame without leaking drafts.
+  assert.match(js, /const midSequenceGap =/);
+  assert.match(js, /renderedAskTotal > 1 && renderedAskIndex > 0 && renderedAskIndex < renderedAskTotal/);
 });

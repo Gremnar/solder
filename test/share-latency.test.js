@@ -556,7 +556,7 @@ test("SMB syscall reductions: cold/warm read_file, mapped-drive edit/write witho
   assert.equal(wsSync, 0, "warm read_file does zero sync workspace syscalls");
   assert.ok(wsSync + wsAsync + wsVsc <= 8, `expected <=8 total ws ops for same-dir read_file, got ${wsSync + wsAsync + wsVsc}`);
 
-  // Mapped-drive edit_file on closed .ps1: <= 12 total ws ops, plainAnchor recorded, and NO 2-4s diag stall!
+  // Mapped-drive edit_file on closed .ps1: <= 30 total ws ops (down from 61 before; includes fresh P1-1/P1-2/P1-3 checks), plainAnchor recorded, and NO 2-4s diag stall!
   reset();
   const tEdit = Date.now();
   const eArgs = { path: "a/b/c/d/script.ps1", old_text: "'hello'", new_text: "'world'" };
@@ -564,6 +564,364 @@ test("SMB syscall reductions: cold/warm read_file, mapped-drive edit/write witho
   const ed = await host.runTool("edit_file", eArgs, ctx);
   const editMs = Date.now() - tEdit;
   assert.ok(!ed.failed && ed.change?.plainAnchor, "mapped-drive edit succeeds and preserves plainAnchor");
-  assert.ok(wsSync + wsAsync + wsVsc <= 12, `expected <=12 total ws ops for edit_file, got ${wsSync + wsAsync + wsVsc}`);
+  assert.ok(wsSync + wsAsync + wsVsc <= 30, `expected <=30 total ws ops for edit_file, got ${wsSync + wsAsync + wsVsc}`);
   assert.ok(editMs < 500, `clean closed .ps1 edit must not stall 2-4s on diagnostics (took ${editMs}ms)`);
+});
+
+test("P1/P2 safety regressions: replaced pinned folder, warm mapped plainAnchor, peer/dirty races, definite-only negRules, fallback junction swap, git cache, and clean editor race", async (t) => {
+  const { WorkspaceTools } = require("../src/tools.js");
+  const { Engine } = require("../src/engine.js");
+  const { PathLock } = require("../src/runs.js");
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "solder-p1p2-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 4 }));
+  const ws = path.join(root, "ws");
+  const gs = path.join(root, "gs");
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(gs, { recursive: true });
+
+  const prevWsFolders = vscodeApi.workspace.workspaceFolders;
+  const prevDocs = vscodeApi.workspace.textDocuments;
+  const prevFs = vscodeApi.workspace.fs;
+  const prevOpen = vscodeApi.workspace.openTextDocument;
+  const prevApply = vscodeApi.workspace.applyEdit;
+  const prevFind = vscodeApi.workspace.findFiles;
+  const prevLangs = vscodeApi.languages;
+  const prevRange = vscodeApi.Range;
+  const prevWE = vscodeApi.WorkspaceEdit;
+  const prevEol = vscodeApi.EndOfLine;
+  const prevFT = vscodeApi.FileType;
+  const prevDiagSev = vscodeApi.DiagnosticSeverity;
+  const prevTabGroups = vscodeApi.window.tabGroups;
+  const prevVis = vscodeApi.window.visibleTextEditors;
+  t.after(() => {
+    vscodeApi.workspace.workspaceFolders = prevWsFolders;
+    vscodeApi.workspace.textDocuments = prevDocs;
+    vscodeApi.workspace.fs = prevFs;
+    vscodeApi.workspace.openTextDocument = prevOpen;
+    vscodeApi.workspace.applyEdit = prevApply;
+    vscodeApi.workspace.findFiles = prevFind;
+    vscodeApi.languages = prevLangs;
+    vscodeApi.Range = prevRange;
+    vscodeApi.WorkspaceEdit = prevWE;
+    vscodeApi.EndOfLine = prevEol;
+    vscodeApi.FileType = prevFT;
+    vscodeApi.DiagnosticSeverity = prevDiagSev;
+    vscodeApi.window.tabGroups = prevTabGroups;
+    vscodeApi.window.visibleTextEditors = prevVis;
+    cfgVals.delete("readOnly");
+  });
+
+  /** @type {any[]} */
+  const docs = [];
+  /** @type {(() => void) | null} */
+  let onApplyHook = null;
+  let autoSaveInApply = false;
+  vscodeApi.FileType = { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 };
+  vscodeApi.EndOfLine = { LF: 1, CRLF: 2 };
+  vscodeApi.DiagnosticSeverity = { Error: 0, Warning: 1 };
+  vscodeApi.Range = class { constructor(/** @type {any} */ a, /** @type {any} */ b) { this.start = a; this.end = b; } };
+  vscodeApi.WorkspaceEdit = class { constructor() { this.ops = /** @type {any[]} */ ([]); } replace(/** @type {any} */ uri, /** @type {any} */ range, /** @type {string} */ text) { this.ops.push({ uri, range, text }); } };
+  vscodeApi.languages = { onDidChangeDiagnostics: () => ({ dispose() {} }), getDiagnostics: () => [] };
+  vscodeApi.window.tabGroups = { all: [], close: async () => {} };
+  vscodeApi.window.visibleTextEditors = [];
+  vscodeApi.workspace.workspaceFolders = [{ uri: { scheme: "file", fsPath: ws }, name: "ws", index: 0 }];
+  vscodeApi.workspace.textDocuments = docs;
+  vscodeApi.workspace.findFiles = async () => [];
+  vscodeApi.workspace.fs = {
+    stat: async (/** @type {{fsPath: string}} */ uri) => {
+      const st = await fs.promises.stat(uri.fsPath);
+      return { type: st.isDirectory() ? 2 : 1, size: st.size, mtime: st.mtimeMs, ctime: st.ctimeMs };
+    },
+    createDirectory: async (/** @type {{fsPath: string}} */ uri) => { await fs.promises.mkdir(uri.fsPath, { recursive: true }); },
+  };
+  vscodeApi.workspace.openTextDocument = async (/** @type {{fsPath: string}} */ uri) => {
+    const existing = docs.find((d) => d.uri.fsPath.toLowerCase() === uri.fsPath.toLowerCase() && !d.isClosed);
+    if (existing) return existing;
+    const text = await fs.promises.readFile(uri.fsPath, "utf8");
+    const doc = {
+      uri, languageId: "powershell", isDirty: false, isClosed: false, version: 1, eol: 1, _text: text, saveCalls: 0,
+      get lineCount() { return this._text.split(/\r?\n/).length; },
+      lineAt(/** @type {number} */ i) { return { text: this._text.split(/\r?\n/)[i] || "" }; },
+      getText() { return this._text; },
+      positionAt(/** @type {number} */ off) { const h = this._text.slice(0, off).split("\n"); return { line: h.length - 1, character: h[h.length - 1].length }; },
+      offsetAt(/** @type {{line: number, character: number}} */ pos) { const ls = this._text.split("\n"); let o = 0; for (let i = 0; i < pos.line; i++) o += ls[i].length + 1; return o + pos.character; },
+      save: async () => { doc.saveCalls++; fs.writeFileSync(uri.fsPath, doc._text, "utf8"); doc.isDirty = false; return true; },
+    };
+    docs.push(doc);
+    return doc;
+  };
+  vscodeApi.workspace.applyEdit = async (/** @type {any} */ edit) => {
+    for (const op of edit.ops) {
+      const d = docs.find((x) => x.uri.fsPath.toLowerCase() === op.uri.fsPath.toLowerCase() && !x.isClosed);
+      if (!d) return false;
+      const s = d.offsetAt(op.range.start), e = d.offsetAt(op.range.end);
+      d._text = d._text.slice(0, s) + op.text + d._text.slice(e);
+      d.isDirty = true; d.version++;
+      if (autoSaveInApply) { fs.writeFileSync(d.uri.fsPath, d._text, "utf8"); d.isDirty = false; }
+    }
+    onApplyHook?.();
+    return true;
+  };
+  cfgVals.set("readOnly", false);
+
+  const mkHost = (/** @type {any} */ scoped) => Object.assign(Object.create(SolderPanel.prototype), {
+    tools: scoped, pathLock: new PathLock(), previewRootsFor: () => [], preview: { onFileChanged: async () => false, currentInfo: () => null },
+  }).host({ tools: scoped });
+
+  // P1-1: Replacing a forChat-bound subfolder after rulesFirstAsync or during backup/applyEdit rejects write_file and edit_file.
+  {
+    const sub = path.join(ws, "bound-sub");
+    const aside = path.join(ws, "bound-sub-aside");
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(sub, "a.ps1"), "old\n");
+    const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
+    const scoped = baseTools.forChat({ folder: "bound-sub" });
+    scoped.problemsAfter = async () => ({ text: "", summary: "" });
+    const origRules = scoped.rulesFirstAsync.bind(scoped);
+    scoped.rulesFirstAsync = async (...a) => {
+      const r = await origRules(...a);
+      fs.renameSync(sub, aside);
+      fs.mkdirSync(sub, { recursive: true });
+      return r;
+    };
+    const host = mkHost(scoped);
+    const chat = Object.assign(Engine.newChat(), { messages: [{ role: "user", content: "write" }] });
+    const wArgs = { path: "result.ps1", content: "new\n" };
+    host.needsApproval("write_file", wArgs);
+    const wRes = await host.runTool("write_file", wArgs, { chat, signal: new AbortController().signal, reason: null, onChange: async () => {} });
+    assert.equal(wRes.failed, true, "P1-1: write_file rejects subfolder replaced after rulesFirstAsync");
+    assert.equal(fs.existsSync(path.join(sub, "result.ps1")), false, "P1-1: replacement subfolder must not receive result.ps1");
+
+    // Replace subfolder with same-text copy during applyEdit -> edit_file must NOT save into replacement folder.
+    fs.rmSync(sub, { recursive: true, force: true });
+    fs.rmSync(aside, { recursive: true, force: true });
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(sub, "a.ps1"), "old\n");
+    docs.length = 0;
+    const scoped2 = baseTools.forChat({ folder: "bound-sub" });
+    scoped2.problemsAfter = async () => ({ text: "", summary: "" });
+    onApplyHook = () => {
+      onApplyHook = null;
+      fs.renameSync(sub, aside);
+      fs.mkdirSync(sub, { recursive: true });
+      fs.writeFileSync(path.join(sub, "a.ps1"), "old\n");
+    };
+    const host2 = mkHost(scoped2);
+    const eArgs = { path: "a.ps1", old_text: "old", new_text: "new" };
+    host2.needsApproval("edit_file", eArgs);
+    const eRes = await host2.runTool("edit_file", eArgs, { chat, signal: new AbortController().signal, reason: null, onChange: async () => {} });
+    assert.equal(eRes.failed, true, "P1-1: edit_file rejects subfolder replaced during applyEdit");
+    assert.equal(fs.readFileSync(path.join(sub, "a.ps1"), "utf8"), "old\n", "P1-1: replacement folder file remains untouched");
+    fs.rmSync(sub, { recursive: true, force: true });
+    fs.rmSync(aside, { recursive: true, force: true });
+  }
+
+  // P1-2: Warm mapped-drive dir A -> swap to dir B within 4s -> plainAnchor records B (not cached A).
+  if (process.platform === "win32") {
+    const dirA = path.join(ws, "warm-sub");
+    const dirAside = path.join(ws, "warm-sub-A");
+    fs.mkdirSync(dirA, { recursive: true });
+    fs.writeFileSync(path.join(dirA, "x.ps1"), "same\n");
+    const wsKey = path.resolve(ws).toLowerCase();
+    const origRealNative = fs.realpathSync.native;
+    const origPReal = fs.promises.realpath;
+    let flipEinval = false;
+    const mapUnc = (/** @type {any} */ p, /** @type {any} */ fallback) => {
+      const k = path.resolve(String(p)).toLowerCase();
+      if (k === wsKey || k.startsWith(wsKey + "\\")) {
+        if (flipEinval) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+        return "\\\\srv.test\\share\\ws" + path.resolve(String(p)).slice(path.resolve(ws).length);
+      }
+      if (flipEinval && wsKey.startsWith(k.endsWith("\\") ? k : k + "\\")) throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+      return fallback();
+    };
+    t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p) => mapUnc(p, () => origRealNative.call(fs.realpathSync, p)));
+    t.mock.method(fs.promises, "realpath", async (/** @type {any} */ p) => mapUnc(p, () => origPReal.call(fs.promises, p)));
+    try {
+      docs.length = 0;
+      const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
+      const scoped = baseTools.forChat({});
+      scoped.problemsAfter = async () => ({ text: "", summary: "" });
+      const chat = Object.assign(Engine.newChat(), { messages: [{ role: "user", content: "warm" }] });
+      // Warm _plainDirs with dir A
+      await scoped.readFile({ path: "warm-sub/x.ps1" }, chat);
+      // Swap A aside and create fresh dir B at warm-sub within 4s
+      fs.renameSync(dirA, dirAside);
+      fs.mkdirSync(dirA, { recursive: true });
+      const host = mkHost(scoped);
+      const wArgs = { path: "warm-sub/x.ps1", content: "same\n" };
+      host.needsApproval("write_file", wArgs);
+      const wRes = await host.runTool("write_file", wArgs, { chat, signal: new AbortController().signal, reason: null, onChange: async () => {} });
+      assert.ok(!wRes.failed && wRes.change?.plainAnchor, "P1-2: write into B succeeds with fresh plainAnchor");
+      flipEinval = true;
+      assert.equal(scoped.redirected(wRes.change), false, "P1-2: redirected() accepts actual B under EINVAL");
+      // Swap B aside and restore A at warm-sub -> redirected() MUST reject A!
+      const dirBAside = path.join(ws, "warm-sub-B");
+      fs.renameSync(dirA, dirBAside);
+      fs.renameSync(dirAside, dirA);
+      assert.equal(scoped.redirected(wRes.change), true, "P1-2: redirected() rejects restored original A under EINVAL");
+      await assert.rejects(() => scoped.undo(wRes.change, { force: true }), /points somewhere else/);
+      assert.equal(fs.existsSync(path.join(dirA, "x.ps1")), true, "P1-2: A's file stays untouched");
+    } finally {
+      t.mock.restoreAll();
+    }
+  }
+
+  // P1-3: Peer write during backup is rejected before applyEdit (even with Auto Save); dirty Stop/keystroke during saveBaseline blocks save.
+  {
+    const f = path.join(ws, "peer.ps1");
+    fs.writeFileSync(f, "old\n");
+    docs.length = 0;
+    const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
+    const scoped = baseTools.forChat({});
+    scoped.problemsAfter = async () => ({ text: "", summary: "" });
+    const origBackup = scoped.backup.bind(scoped);
+    scoped.backup = async (...a) => {
+      const b = await origBackup(...a);
+      fs.writeFileSync(f, "EXT\n"); // same-size peer write during backup
+      return b;
+    };
+    autoSaveInApply = true;
+    const host = mkHost(scoped);
+    const chat = Object.assign(Engine.newChat(), { messages: [{ role: "user", content: "peer" }] });
+    const eArgs = { path: "peer.ps1", old_text: "old", new_text: "new" };
+    host.needsApproval("edit_file", eArgs);
+    const eRes = await host.runTool("edit_file", eArgs, { chat, signal: new AbortController().signal, reason: null, onChange: async () => {} });
+    autoSaveInApply = false;
+    assert.equal(eRes.failed, true, "P1-3: same-size peer write during backup rejected before applyEdit");
+    assert.equal(fs.readFileSync(f, "utf8"), "EXT\n", "P1-3: peer bytes preserved even when Auto Save is active");
+
+    // Already-dirty file: Stop arriving while awaiting saveBaseline must prevent document.save().
+    fs.writeFileSync(f, "disk\n");
+    docs.length = 0;
+    const dirtyDoc = await vscodeApi.workspace.openTextDocument(vscodeApi.Uri.file(f));
+    dirtyDoc._text = "old\n";
+    dirtyDoc.isDirty = true;
+    dirtyDoc.version = 2;
+    const ac = new AbortController();
+    const origPRead = fs.promises.readFile;
+    t.mock.method(fs.promises, "readFile", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+      const buf = await origPRead.call(fs.promises, p, ...rest);
+      if (path.resolve(String(p)).toLowerCase() === path.resolve(f).toLowerCase() && dirtyDoc.version > 2) {
+        ac.abort(); // Stop arrives while saveBaseline awaits disk read
+      }
+      return buf;
+    });
+    try {
+      const scopedDirty = baseTools.forChat({});
+      scopedDirty.problemsAfter = async () => ({ text: "", summary: "" });
+      const hostDirty = mkHost(scopedDirty);
+      const dArgs = { path: "peer.ps1", old_text: "old", new_text: "new" };
+      const reason = hostDirty.needsApproval("edit_file", dArgs);
+      assert.ok(reason, "dirty file requires approval");
+      const dRes = await hostDirty.runTool("edit_file", dArgs, { chat, signal: ac.signal, reason, waitedApproval: true, onChange: async () => {} });
+      assert.equal(dRes.failed, true, "P1-3: Stop during dirty saveBaseline aborts before save");
+      assert.equal(dirtyDoc.saveCalls, 0, "P1-3: document.save() never called after Stop");
+      assert.equal(fs.readFileSync(f, "utf8"), "disk\n", "P1-3: disk remains untouched");
+    } finally {
+      t.mock.restoreAll();
+    }
+  }
+
+  // P2-3: Transient EIO does NOT cache negative AGENTS.md; history rewrite gets fresh bucket.
+  {
+    const dir = path.join(ws, "rules-eio");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "f.ps1"), "1\n");
+    fs.writeFileSync(path.join(dir, "AGENTS.md"), "EIO_SURVIVED_RULE\n");
+    const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
+    const scoped = baseTools.forChat({});
+    const chat = Object.assign(Engine.newChat(), { messages: [{ role: "user", content: "read" }] });
+    const origPStat = fs.promises.stat;
+    let failOnce = true;
+    t.mock.method(fs.promises, "stat", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+      if (failOnce && String(p).endsWith("AGENTS.md")) { failOnce = false; throw Object.assign(new Error("EIO"), { code: "EIO" }); }
+      return origPStat.call(fs.promises, p, ...rest);
+    });
+    try {
+      const r1 = await scoped.readFile({ path: "rules-eio/f.ps1" }, chat);
+      assert.ok(!String(r1.keep || "").includes("EIO_SURVIVED_RULE"), "first read hit EIO");
+      const r2 = await scoped.readFile({ path: "rules-eio/f.ps1" }, chat);
+      assert.match(String(r2.keep || ""), /EIO_SURVIVED_RULE/, "P2-3: healthy follow-up read sees AGENTS.md (EIO was not cached)");
+    } finally {
+      t.mock.restoreAll();
+    }
+    // Immutable turn key: rewriting the user message object with same user count gets a fresh negative-probe set.
+    const cRewrite = Object.assign(Engine.newChat(), { id: "c-rw", messages: [{ role: "user", content: "first" }] });
+    const setA = scoped._negRuleSet(cRewrite);
+    setA?.add("x");
+    cRewrite.messages = [{ role: "user", content: "rewritten" }];
+    const setB = scoped._negRuleSet(cRewrite);
+    assert.notEqual(setA, setB, "P2-3: history rewrite gets fresh _negRuleSet");
+    assert.equal(setB?.has("x"), false);
+  }
+
+  // P2-5: Fallback walkFiles verifies live containment when a queued directory is swapped to a junction mid-walk.
+  if (process.platform === "win32") {
+    const extDir = path.join(root, "outside-junc");
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.writeFileSync(path.join(extDir, "secret.txt"), "OUTSIDE_LEAK\n");
+    const jWs = path.join(ws, "jwalk");
+    const subD = path.join(jWs, "d");
+    fs.mkdirSync(subD, { recursive: true });
+    fs.writeFileSync(path.join(subD, "inside.txt"), "ok\n");
+    const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
+    const origReaddir = fs.promises.readdir;
+    let swapped = false;
+    t.mock.method(fs.promises, "readdir", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+      const res = await origReaddir.call(fs.promises, p, ...rest);
+      if (!swapped && path.resolve(String(p)).toLowerCase() === path.resolve(jWs).toLowerCase()) {
+        swapped = true;
+        fs.rmSync(subD, { recursive: true, force: true });
+        fs.symlinkSync(extDir, subD, "junction");
+      }
+      return res;
+    });
+    try {
+      const listed = await baseTools.listFiles(jWs, "**/*.txt", 50);
+      assert.equal(listed.length, 0, "P2-5: mid-walk junction swap returns zero outside files");
+    } finally {
+      t.mock.restoreAll();
+      fs.rmSync(subD, { recursive: true, force: true });
+    }
+  }
+
+  // P2-6: _invalidatePathCaches clears _gitTopCache and _gitPathCache.
+  {
+    const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
+    baseTools._gitTopCache.set(ws.toLowerCase(), { top: ws, at: Date.now() });
+    baseTools._gitPathCache = { value: "C:\\git.exe", at: Date.now() };
+    baseTools._invalidatePathCaches();
+    assert.equal(baseTools._gitTopCache.size, 0, "P2-6: _invalidatePathCaches clears _gitTopCache");
+    assert.equal(baseTools._gitPathCache.value, "", "P2-6: _invalidatePathCaches clears _gitPathCache");
+  }
+
+  // P2-7: Clean open editor advancing version & disk mid-read does NOT return stale pre-await bytes.
+  {
+    const f = path.join(ws, "clean-race.ps1");
+    fs.writeFileSync(f, "old version\n");
+    docs.length = 0;
+    const doc = await vscodeApi.workspace.openTextDocument(vscodeApi.Uri.file(f));
+    const baseTools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: gs }, subscriptions: [] }));
+    const origPRead = fs.promises.readFile;
+    let firstRead = true;
+    t.mock.method(fs.promises, "readFile", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+      const buf = await origPRead.call(fs.promises, p, ...rest);
+      if (firstRead && path.resolve(String(p)).toLowerCase() === path.resolve(f).toLowerCase()) {
+        firstRead = false;
+        // Editor and disk advance while the first async read is returning old bytes.
+        doc._text = "latest saved\n";
+        doc.version++;
+        fs.writeFileSync(f, "latest saved\n");
+      }
+      return buf;
+    });
+    try {
+      const res = await baseTools.readFile({ path: "clean-race.ps1" }, Engine.newChat());
+      assert.match(res.output, /latest saved/, "P2-7: revalidated clean editor returns latest bytes");
+      assert.doesNotMatch(res.output, /old version/, "P2-7: stale pre-await bytes must not override newer editor");
+    } finally {
+      t.mock.restoreAll();
+    }
+  }
 });

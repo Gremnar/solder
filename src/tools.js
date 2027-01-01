@@ -195,14 +195,12 @@ class WorkspaceTools {
     this._plainDirs = new Map();
     /** Short-TTL workspace root realpath cache (invalidated on workspace folder change or mismatch). @type {Map<string, {at:number, real:string}>} */
     this._rootReals = new Map();
-    /** Per-turn negative instruction-file (`AGENTS.md`) probe cache keyed by `chatId:turn`. @type {Map<string, Set<string>>} */
+    /** Per-turn negative instruction-file (`AGENTS.md`) probe cache keyed by immutable run/message identity. @type {Map<string, Set<string>>} */
     this._negRules = new Map();
-    /** Short-TTL git executable, toplevel, and quiet-filter caches for `changes`. */
+    /** Short-TTL git executable and toplevel caches for `changes` (cleared on workspace/fs invalidation). */
     this._gitPathCache = { value: "", at: 0 };
     /** @type {Map<string, {top:string, at:number}>} */
     this._gitTopCache = new Map();
-    /** @type {Map<string, {stamp:string, args:string[], at:number}>} */
-    this._gitQuietCache = new Map();
     if (typeof vscode.workspace.onDidChangeWorkspaceFolders === "function") {
       context.subscriptions?.push(vscode.workspace.onDidChangeWorkspaceFolders(() => {
         this._invalidatePathCaches();
@@ -211,29 +209,42 @@ class WorkspaceTools {
     }
     /** Root owner of shared caches, listeners and DocsIndex so `forChat()` clones never duplicate them. */
     this._root = this;
+    /** Monotonic per-chat-scope run token so history rewrites or new runs never reuse stale `_negRules` entries. */
+    this._negRunId = 0;
     /** @type {{base:string, roots:string[], folder:string, project:string, home:string, binding:string, rootStat?:(folder:string)=>{dev:bigint, ino:bigint, birthtimeNs:bigint}|undefined, current:(homes?:Map<string,string>,first?:import("node:fs").BigIntStats)=>boolean, currentAsync:(homes?:Map<string,string>,signal?:AbortSignal)=>Promise<boolean>} | undefined} */
     this.location = undefined;
   }
 
-  /** Clear short-TTL ancestor/root path caches (called on workspace folder change, move/remove, or mismatch). */
+  /** Clear short-TTL ancestor/root/git path caches (called on workspace folder change, approval boundary, move/remove, or mismatch). */
   _invalidatePathCaches() {
     const r = this._root || this;
     r._plainDirs?.clear();
     r._rootReals?.clear();
+    r._gitTopCache?.clear();
+    r._gitPathCache = { value: "", at: 0 };
   }
 
-  /** Clear per-turn negative `AGENTS.md` probe cache (called when writing/moving an instruction file or workspace change). */
+  /** Clear per-turn negative `AGENTS.md` probe cache (called on approval boundary, instruction-file write/move, or workspace change). */
   _invalidateNegRules() {
     const r = this._root || this;
     r._negRules?.clear();
   }
 
-  /** Per-turn negative-probe set for a chat with active messages (returns null for stateless/empty chat objects). @param {any} chat */
+  /** Per-turn negative-probe set keyed by immutable run token + last user message object identity (immune to history rewrites). @param {any} chat */
   _negRuleSet(chat) {
     if (!chat || !Array.isArray(chat.messages) || !chat.messages.length) return null;
     const store = (this._root || this)._negRules;
     if (!store) return null;
-    const key = taskOf(chat);
+    let userCount = 0;
+    /** @type {any} */
+    let lastUser = null;
+    for (const m of chat.messages) {
+      if (m && m.role === "user") { userCount++; lastUser = m; }
+    }
+    if (!lastUser || typeof lastUser !== "object") return null;
+    let msgId = NEG_MSG_IDS.get(lastUser);
+    if (!msgId) NEG_MSG_IDS.set(lastUser, msgId = ++negRuleSeq);
+    const key = `${this._negRunId || 0}:${chat.id ?? ""}:${msgId}:${userCount}:${String(lastUser.content ?? "").length}`;
     let set = store.get(key);
     if (!set) {
       if (store.size > 32) store.clear();
@@ -253,6 +264,7 @@ class WorkspaceTools {
     const root = this._root || this;
     const child = Object.create(root);
     child._root = root;
+    child._negRunId = ++negRuleSeq;
     child.folder = String(scope.folder || "");
     child.scratchDir = String(scope.scratchDir || "");
     child.attached = new Set(scope.attached || []);
@@ -951,7 +963,9 @@ class WorkspaceTools {
     // folders is looked up only when the workspace's alone don't account for a network link.
     const near = [...roots, ...(this.scratchDir ? [this.scratchDir] : [])];
     const plainCache = walks instanceof Map ? undefined : (this._root || this)._plainDirs;
-    if (networkLink(full, near, walks, reals, plainCache) && networkLink(full, [...near, ...this.referenceFolders()], walks, reals, plainCache)) throw new ToolError(RESULTS.networkPath);
+    /** @type {{leafSize?: number, plainInside?: boolean}} */
+    const linkMeta = {};
+    if (networkLink(full, near, walks, reals, plainCache, linkMeta) && networkLink(full, [...near, ...this.referenceFolders()], walks, reals, plainCache)) throw new ToolError(RESULTS.networkPath);
     // The path's real path once, and each folder's once, however many folders it's compared with.
     /** @type {string | undefined} */
     let realFull;
@@ -994,13 +1008,16 @@ class WorkspaceTools {
       if (isNetwork(real()) && ![...near, ...this.referenceFolders(), ...(/^[a-z]:\\$/i.test(drive) ? [drive] : [])]
         .some((folder) => within(real(), realOf(folder)))) throw new ToolError(RESULTS.networkPath);
     }
-    return { uri: vscode.Uri.file(full), full, inside, real: realFull, leafNative, anyNative, shown: this.shown(full), builtin: false,
+    return { uri: vscode.Uri.file(full), full, inside, real: realFull, leafNative, anyNative,
+      ...(typeof linkMeta.leafSize === "number" ? { leafSize: linkMeta.leafSize } : {}),
+      shown: this.shown(full), builtin: false,
       ...(this.location ? { scopeCurrent: this.location.current } : {}) };
   }
 
   /** Async counterpart of `resolve` used by parallel read preflight, `withFolderRules`, and `workerVersionAsync` to avoid stalling the extension host.
-   * @param {string} given @param {Map<string, string>} [reals] @param {Map<string, any>} [walks] */
-  async resolveAsync(given, reals = new Map(), walks = undefined, /** @type {AbortSignal|undefined} */ signal = undefined) {
+   * @param {string} given @param {Map<string, string>} [reals] @param {Map<string, any>} [walks]
+   * @param {AbortSignal} [signal] @param {(info: {full: string, leafSize?: number}) => void} [onPlainInside] */
+  async resolveAsync(given, reals = new Map(), walks = undefined, signal = undefined, onPlainInside = undefined) {
     const root = this.root();
     const raw = String(given ?? "").trim().replace(/^["']|["']$/g, "");
     if (!raw) throw new ToolError(RESULTS.noPath);
@@ -1014,7 +1031,14 @@ class WorkspaceTools {
     if (isNetwork(full) && !roots.some((folder) => within(full, folder)) && !shared()) throw new ToolError(RESULTS.networkPath);
     const near = [...roots, ...(this.scratchDir ? [this.scratchDir] : [])];
     const plainCache = (this._root || this)._plainDirs;
-    if (await networkLinkAsync(full, near, walks, signal, reals, plainCache) && await networkLinkAsync(full, [...near, ...this.referenceFolders()], walks, signal, reals, plainCache)) throw new ToolError(RESULTS.networkPath);
+    /** @type {{leafSize?: number, plainInside?: boolean}} */
+    const linkMeta = {};
+    if (await networkLinkAsync(full, near, walks, signal, reals, plainCache, linkMeta) && await networkLinkAsync(full, [...near, ...this.referenceFolders()], walks, signal, reals, plainCache)) throw new ToolError(RESULTS.networkPath);
+    // Notify parallel read preflight as soon as lstat confirms every component inside a workspace root is a plain
+    // non-symlink regular file so a slow realpath on one file never stalls sibling reads in the same batch.
+    if (onPlainInside && linkMeta.plainInside && root && roots.some((folder) => within(full, folder))) {
+      onPlainInside({ full, leafSize: linkMeta.leafSize });
+    }
     /** @type {string | undefined} */
     let realFull;
     let leafNative = false;
@@ -1062,8 +1086,32 @@ class WorkspaceTools {
         if (!ok) throw new ToolError(RESULTS.networkPath);
       }
     }
-    return { uri: vscode.Uri.file(full), full, inside, real: realFull, leafNative, anyNative, shown: this.shown(full), builtin: false,
+    return { uri: vscode.Uri.file(full), full, inside, real: realFull, leafNative, anyNative,
+      ...(typeof linkMeta.leafSize === "number" ? { leafSize: linkMeta.leafSize } : {}),
+      shown: this.shown(full), builtin: false,
       ...(this.location ? { scopeCurrent: this.location.current } : {}) };
+  }
+
+  /** Conservative mathematical upper bound on a regular `read_file` call's output length from its known leaf byte size.
+   * Returns `undefined` when the file size isn't known, is open-dirty, or could expand (Office/SQLite/binary) so callers
+   * fall back to `maxStepChars` and never emit premature checkmarks on genuine batch overflow.
+   * @param {{full: string, leafSize?: number} | undefined} file @param {any} args @param {number} maxStepChars */
+  readUpperBound(file, args, maxStepChars) {
+    if (!file || typeof file.leafSize !== "number" || file.leafSize < 0) return undefined;
+    if (isOffice(file.full) || /\.(?:sqlite|sqlite3|db|db3|s3db|sl3|mdb|accdb|dat|bin)$/i.test(file.full)) return undefined;
+    const open = this.openTarget?.(file.full);
+    if (open?.isDirty) return undefined;
+    const leafSize = file.leafSize;
+    const maxLines = Math.min(MAX_READ_LINES, leafSize + 1);
+    const start = Math.max(1, Math.trunc(Number(args?.start_line) || 1));
+    const maxLineNo = Math.min(leafSize + 1, start + maxLines - 1);
+    const prefixTotal = start === 1
+      ? (maxLines <= 9 ? maxLines * 2
+        : maxLines <= 99 ? 18 + (maxLines - 9) * 3
+        : maxLines <= 999 ? 288 + (maxLines - 99) * 4
+        : 3888 + (maxLines - 999) * 5)
+      : maxLines * (String(Math.max(1, maxLineNo)).length + 1);
+    return Math.min(maxStepChars, MAX_OUTPUT_CHARS + 1024, leafSize + prefixTotal + 1024);
   }
 
   /**
@@ -1154,14 +1202,16 @@ class WorkspaceTools {
     try {
       switch (name) {
         case "read_file": return await this.readFile(args, ctx.chat, ctx.signal, ctx);
-        // Single-file outline has no cross-file paths; skip withFolderRules there so outline lines aren't probed as files.
+        // Single-file outline still loads rules for its explicit input file's folder while skipping output-line parsing
+        // so symbol lines ("function Get-Greeting 1–4") are never probed as paths.
         case "symbols": {
           const out = await this.symbols(args, ctx.signal, ctx.resolved);
-          if (args.path && !args.name) return out;
-          return await this.withFolderRules(out, ctx.chat, args.path ? [String(args.path)] : [], ctx.signal);
+          const parseOutput = !(args.path && !args.name);
+          const explicit = args.path ? [...new Set([out?.observed?.path, String(args.path)].filter(Boolean))] : [];
+          return await this.withFolderRules(out, ctx.chat, explicit, ctx.signal, !!ctx.deferRules, parseOutput, ctx.resolved);
         }
         case "changes": return await this.changes(args, ctx.signal);
-        case "search": return args.docs ? await this.search(args, ctx.signal) : await this.withFolderRules(await this.search(args, ctx.signal), ctx.chat, [], ctx.signal);
+        case "search": return args.docs ? await this.search(args, ctx.signal) : await this.withFolderRules(await this.search(args, ctx.signal), ctx.chat, [], ctx.signal, !!ctx.deferRules, true);
         case "find_files": return await this.findFiles(args, ctx.signal);
         case "edit_file": return await this.editFile(args, ctx.chat, ctx.edit, ctx);
         case "write_file": return await this.writeFile(args, ctx.chat, ctx.edit, ctx);
@@ -1181,10 +1231,11 @@ class WorkspaceTools {
 
   // ------------------------------------------------------------------ read_file --
 
-  /** @typedef {{readHomes?:Map<string,string>, readFile?:any, reason?:string|null, rules?:Map<string, Promise<boolean>>, deferRules?:boolean}} ReadContext */
+  /** @typedef {{readHomes?:Map<string,string>, readFile?:any, readFilePromise?:Promise<any>, reason?:string|null, rules?:Map<string, Promise<boolean>>, deferRules?:boolean}} ReadContext */
   async readFile(/** @type {any} */ args, /** @type {any} */ chat, /** @type {AbortSignal | undefined} */ signal = undefined,
     /** @type {ReadContext} */ ctx = {}) {
-    let file = ctx.readFile ?? await this.resolveAsync(args.path, ctx.readHomes, undefined, signal);
+    let file = ctx.readFile ?? (ctx.readFilePromise ? await ctx.readFilePromise : null) ?? await this.resolveAsync(args.path, ctx.readHomes, undefined, signal);
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     if (ctx.readHomes && this.needsApproval("read_file", args, false, file) !== (ctx.reason ?? null)) {
       return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
     }
@@ -1270,6 +1321,7 @@ class WorkspaceTools {
     let document;
     const office = isOffice(file.full);
     const open = !office ? vscode.workspace.textDocuments?.find(d => d.uri.scheme === "file" && sameEditorPath(d.uri.fsPath, file.full) && !d.isClosed) : undefined;
+    const openVersion = open ? open.version : undefined;
     const directRead = !office && !open && bytes <= 20 * 1024 * 1024;
     const needsRaw = directRead || (!office && open && !open.isDirty && bytes <= 256 * 1024);
     const rawPromise = needsRaw ? fs.promises.readFile(file.full, { signal }).catch(() => undefined) : Promise.resolve(undefined);
@@ -1279,6 +1331,7 @@ class WorkspaceTools {
       this.probeRules(file, chat, signal, ctx),
     ]);
     if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    const openNow = !office ? vscode.workspace.textDocuments?.find(d => d.uri.scheme === "file" && sameEditorPath(d.uri.fsPath, file.full) && !d.isClosed) : undefined;
     const sqlite = !office && isSqlite(file.full, raw);
     if (office) {
       // Word, Excel and PowerPoint as the docs index reads them, parsed off-host so large zips never stall VS Code.
@@ -1300,7 +1353,7 @@ class WorkspaceTools {
       if (text === null) throw new ToolError(RESULTS.notText(file.shown));
       const all = text.split(/\r\n|\r|\n/);
       document = { lineCount: all.length, lineAt: (index) => ({ text: all[index] }), getText: () => text };
-    } else if (directRead && raw !== undefined) {
+    } else if (directRead && !openNow && raw !== undefined) {
       // Cold read of a closed file: decode the single async read directly without openTextDocument or sync re-read.
       const decoded = decodeText(raw);
       if (decoded === null) throw new ToolError(RESULTS.notText(file.shown));
@@ -1308,14 +1361,15 @@ class WorkspaceTools {
       document = { lineCount: all.length, lineAt: (index) => ({ text: all[index] }), getText: () => decoded };
     } else {
       try {
-        document = open && !open.isClosed ? open : await vscode.workspace.openTextDocument(file.uri);
+        document = openNow && !openNow.isClosed ? openNow : await vscode.workspace.openTextDocument(file.uri);
       } catch {
         throw new ToolError(RESULTS.notText(file.shown));
       }
       if (!/** @type {any} */ (document).isDirty) {
         // VS Code's copy can be behind the disk without knowing (a network drive's changes often don't reach its
-        // watcher): prefer the async disk bytes when available, and decode legacy Windows-1252 cleanly.
-        const diskBytes = raw ?? await fs.promises.readFile(file.full, { signal }).catch(() => undefined);
+        // watcher): only reuse the pre-await raw sample when document identity and version are still identical.
+        const canReuseRaw = raw !== undefined && open === document && openVersion !== undefined && /** @type {any} */ (document).version === openVersion;
+        const diskBytes = canReuseRaw ? raw : await fs.promises.readFile(file.full, { signal }).catch(() => undefined);
         let fresh = diskBytes !== undefined ? diskTextIfNewer(/** @type {any} */ (document), file.full, diskBytes) : null;
         if (fresh === null && diskBytes && document.getText().includes("\uFFFD") && isWindows1252(diskBytes)) {
           fresh = decodeText(diskBytes);
@@ -1543,10 +1597,7 @@ class WorkspaceTools {
       const exists = await Promise.all(group.map(({ file: ruleFile, key }) => {
         const pending = ctx.rules?.get(ruleFile);
         if (pending) return pending;
-        const probe = fs.promises.stat(ruleFile).then(st => st.isFile(), () => false).then((ok) => {
-          if (!ok && negSet) negSet.add(key);
-          return ok;
-        }).finally(() => ctx.rules?.delete(ruleFile));
+        const probe = probeRuleFileAsync(ruleFile, negSet, key).finally(() => ctx.rules?.delete(ruleFile));
         ctx.rules?.set(ruleFile, probe);
         return probe;
       }));
@@ -1577,19 +1628,24 @@ class WorkspaceTools {
     };
   }
 
-  /** Commit deferred subfolder rules onto a settled parallel read strictly in request order inside Engine._batch.
-   * @param {any} chat @param {any} result */
-  commitPendingRules(chat, result) {
+  /** Commit deferred subfolder rules onto a settled parallel call strictly in request order inside Engine._batch.
+   * `delivered: false` (batchLimit overflow) still attaches ancestor `pendingRules` into `keep`, but never marks
+   * `selfRuleKey` as seen because the file's own content was discarded without being sent to the model.
+   * @param {any} chat @param {any} result @param {{delivered?: boolean}} [options] */
+  commitPendingRules(chat, result, { delivered = true } = {}) {
     if (!chat || !result) return;
     if (result.selfRuleKey) {
-      chat.agentsSeen = Array.isArray(chat.agentsSeen) ? chat.agentsSeen : [];
-      if (!chat.agentsSeen.includes(result.selfRuleKey)) chat.agentsSeen.push(result.selfRuleKey);
+      if (delivered) {
+        chat.agentsSeen = Array.isArray(chat.agentsSeen) ? chat.agentsSeen : [];
+        if (!chat.agentsSeen.includes(result.selfRuleKey)) chat.agentsSeen.push(result.selfRuleKey);
+      }
       delete result.selfRuleKey;
     }
     if (Array.isArray(result.pendingRules) && result.pendingRules.length) {
-      const { notes } = giveRules(result.pendingRules, chat);
+      const { notes } = giveRules(result.pendingRules, chat, result.pendingRulesMax);
       if (notes) result.keep = [result.keep, notes].filter(Boolean).join("\n\n");
       delete result.pendingRules;
+      delete result.pendingRulesMax;
     }
   }
 
@@ -1623,7 +1679,7 @@ class WorkspaceTools {
    * @param {any} result @param {any} chat @param {string[]} first paths to take first (the file a symbols call named)
    * @param {AbortSignal} [signal]
    */
-  async withFolderRules(result, chat, first, signal) {
+  async withFolderRules(result, chat, first, signal, deferRules = false, parseOutput = true, preResolved = undefined) {
     if (!result || result.failed || !chat) return result;
     const names = ruleNames();
     const seen = new Set(Array.isArray(chat.agentsSeen) ? chat.agentsSeen : []);
@@ -1635,29 +1691,32 @@ class WorkspaceTools {
     const reals = new Map(), walks = new Map(), checked = new Set();
     const base = this.base() || process.cwd();
     let unseen = 0;
-    for (const given of [...first, ...namedPaths(String(result.output ?? ""))]) {
+    const sources = parseOutput ? [...first, ...namedPaths(String(result.output ?? ""))] : [...first];
+    for (const given of sources) {
       if (signal?.aborted || folders.size >= 100 || unseen >= MAX_RULES_A_RESULT) break;
       let file;
       // Skip siblings only after verifying an actual workspace file in that
       // logical folder. A missing name or outside link must not mask the next hit.
       const raw = given.trim().replace(/^["']|["']$/g, "");
-      if (folders.has(path.dirname(path.resolve(base, raw)).toLowerCase())) continue;
-      try { file = await this.resolveAsync(given, reals, walks, signal); } catch { continue; }
+      const logicalFull = path.resolve(base, raw);
+      if (folders.has(path.dirname(logicalFull).toLowerCase())) continue;
+      if (preResolved && preResolved.full && preResolved.full.toLowerCase() === logicalFull.toLowerCase()) {
+        file = preResolved;
+      } else {
+        try { file = await this.resolveAsync(given, reals, walks, signal); } catch { continue; }
+      }
       const root = this.rootOf(file.full);
       const folder = path.dirname(file.full).toLowerCase();
       if (!file.inside || !root || folders.has(folder)) continue;
-      try { if (!(await fs.promises.stat(file.full)).isFile()) continue; } catch { continue; }
+      if (!(preResolved && file === preResolved && typeof file.leafSize === "number")) {
+        try { if (!(await fs.promises.stat(file.full)).isFile()) continue; } catch { continue; }
+      }
       if (signal?.aborted) break;
       folders.add(folder);
       const candidates = ruleCandidates(file.full, root, names, checked, seen).filter((c) => !negSet?.has(c.key));
       if (!candidates.length) continue;
       const home = reals.get(root);
-      const exists = await Promise.all(candidates.map((c) =>
-        fs.promises.stat(c.file).then((st) => st.isFile(), () => false).then((ok) => {
-          if (!ok && negSet) negSet.add(c.key);
-          return ok;
-        }),
-      ));
+      const exists = await Promise.all(candidates.map((c) => probeRuleFileAsync(c.file, negSet, c.key)));
       const found = candidates.filter((_, i) => exists[i]);
       for (const rule of found) {
         if (rules.some((other) => other.key === rule.key)) continue;
@@ -1670,6 +1729,9 @@ class WorkspaceTools {
     }
     if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     if (rules.length && this.location && !(await this.location.currentAsync(undefined, signal))) throw new ToolError(TEXTS.targetChanged);
+    if (deferRules) {
+      return rules.length ? { ...result, pendingRules: rules, pendingRulesMax: MAX_RULES_A_RESULT } : result;
+    }
     const { notes } = giveRules(rules, chat, MAX_RULES_A_RESULT);
     return notes ? { ...result, keep: [result.keep, notes].filter(Boolean).join("\n\n") } : result;
   }
@@ -1693,11 +1755,11 @@ class WorkspaceTools {
   }
 
   /** Async counterpart of `rulesFirst` with parallel negative-cached ancestor probes so edits don't block synchronously on SMB.
-   * @param {any} file @param {any} chat @param {AbortSignal} [signal] */
-  async rulesFirstAsync(file, chat, signal = undefined) {
+   * @param {any} file @param {any} chat @param {AbortSignal} [signal] @param {any} [ctx] */
+  async rulesFirstAsync(file, chat, signal = undefined, ctx = undefined) {
     const root = this.rootOf(file.full);
     if (!chat || !file.inside || !root) return null;
-    const negSet = this._negRuleSet(chat);
+    const negSet = ctx?.waitedApproval ? null : this._negRuleSet(chat);
     const selfKey = file.full.toLowerCase();
     const reply = currentReply(chat);
     const inReply = reply ? GIVEN_IN_REPLY.get(reply) : undefined;
@@ -1716,12 +1778,7 @@ class WorkspaceTools {
       toProbe.push(c);
     }
     if (toProbe.length) {
-      const exists = await Promise.all(toProbe.map((c) =>
-        fs.promises.stat(c.file).then((st) => st.isFile(), () => false).then((ok) => {
-          if (!ok && negSet) negSet.add(c.key);
-          return ok;
-        }),
-      ));
+      const exists = await Promise.all(toProbe.map((c) => probeRuleFileAsync(c.file, negSet, c.key)));
       const found = toProbe.filter((_, i) => exists[i]);
       if (found.length) {
         const ownedChecks = await Promise.all(found.map((c) => ownFileAsync(c.file, root, undefined, signal)));
@@ -2121,7 +2178,7 @@ class WorkspaceTools {
     const pathspec = ["--", spec && spec !== "." ? ":(literal)" + spec : "."];
     const observed = { path: where, clipped: false, incomplete: false };
     const [quiet, hasHead] = await Promise.all([
-      this.cachedQuietFilters(git, top, signal),
+      quietFilters(git, top, signal),
       runGit(git, top, ["rev-parse", "--verify", "--quiet", "HEAD"], signal).then(() => true, () => false),
     ]);
     const fail = (/** @type {any} */ error) => { throw new ToolError(RESULTS.gitFailed(error.message)); };
@@ -2235,15 +2292,12 @@ class WorkspaceTools {
       const counts = new Map();
       let diff = "";
       if (hasHead && hasTracked) {
-        const rawDiff = await runGit(git, top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "HEAD", ...pathspec], signal, quiet).catch(() => { observed.incomplete = true; return ""; });
+        const [numstat, rawDiff] = await Promise.all([
+          runGit(git, top, ["diff", "--numstat", "--no-ext-diff", "--no-textconv", "-z", "HEAD", ...pathspec], signal, quiet).catch(() => { observed.incomplete = true; return ""; }),
+          runGit(git, top, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U3", "HEAD", ...pathspec], signal, quiet).catch(() => { observed.incomplete = true; return ""; }),
+        ]);
+        for (const [file, count] of parseNumstat(numstat)) counts.set(file, count);
         diff = withoutSignatureLines(rawDiff);
-        if (rawDiff && rawDiff.length <= INLINE_DIFF_CHARS && !observed.incomplete) {
-          // Derive per-file line counts directly from the inline diff to avoid spawning a second git.exe tree walk.
-          for (const [file, count] of countsFromDiff(rawDiff)) counts.set(file, count);
-        } else if (rawDiff.length > INLINE_DIFF_CHARS || observed.incomplete) {
-          const numstat = await runGit(git, top, ["diff", "--numstat", "--no-ext-diff", "--no-textconv", "-z", "HEAD", ...pathspec], signal, quiet).catch(() => { observed.incomplete = true; return ""; });
-          for (const [file, count] of parseNumstat(numstat)) counts.set(file, count);
-        }
       }
       const lines = entries.slice(0, MAX_CHANGED).map((entry) =>
         `${this.shown(fullOf(entry.path))} · ${entry.label}${counts.has(entry.path) ? " · " + counts.get(entry.path) : ""}`);
@@ -2273,21 +2327,6 @@ class WorkspaceTools {
     const found = trustedProgram("git", [...this.roots(), ...(this.scratchDir ? [this.scratchDir] : [])]);
     if (found) (this._root || this)._gitPathCache = { value: found, at: now };
     return found;
-  }
-
-  /** Cache `quietFilters(git, top)` keyed by `.git/config` mtime+size so repeated `changes` calls avoid spawning `git config`.
-   * @param {string} git @param {string} top @param {AbortSignal} [signal] */
-  async cachedQuietFilters(git, top, signal) {
-    const cache = (this._root || this)._gitQuietCache;
-    const key = path.resolve(top).toLowerCase();
-    const cfgPath = path.join(top, ".git", "config");
-    const st = await fs.promises.stat(cfgPath).catch(() => null);
-    const stamp = st ? `${st.mtimeMs}:${st.size}` : "";
-    const cached = stamp ? cache?.get(key) : undefined;
-    if (cached && cached.stamp === stamp && Date.now() - cached.at < 30_000) return cached.args;
-    const args = await quietFilters(git, top, signal);
-    if (stamp && cache) cache.set(key, { stamp, args, at: Date.now() });
-    return args;
   }
 
   /**
@@ -3077,8 +3116,8 @@ class WorkspaceTools {
     const home = this.rootOf(root) || root;
     const exclude = vscode.workspace.getConfiguration("files", vscode.Uri.file(root)).get("exclude", {});
     const files = await walkFiles(root, globPattern(include), max, { signal, home, exclude, dirs, glob, alsoFolder });
-    // walkFiles already excludes symlinks via Dirent.isFile()/isDirectory(), so a second filesWithin pass is redundant.
-    return files.map((fsPath) => ({ fsPath }));
+    // Verify live containment of unique matched parent directories so a directory replaced with a junction mid-walk never leaks outside files.
+    return verifyWalkedFiles(root, files, signal);
   }
 
   async findFiles(/** @type {any} */ args, /** @type {AbortSignal} */ signal) {
@@ -3132,29 +3171,53 @@ class WorkspaceTools {
    * @param {(markMutating: () => void) => Promise<string>} apply @param {string} before
    * @param {string} [resolvedTarget] @param {boolean} [leafNative] */
   async commitText(ctx, change, diskBefore, apply, before, resolvedTarget, leafNative = false) {
-    // Process queued Stop and editor changes before the final synchronous
-    // checks. Never yield between those checks and starting the write.
+    // Process queued Stop and editor changes, then verify unchanged disk bytes and capture a fresh
+    // pre-write directory chain in parallel BEFORE the final synchronous checks and mutation.
     await new Promise(resolve => setImmediate(resolve));
+    const anchorRoot = this.rootOf(change.path);
+    const wantPlainAnchor = !!anchorRoot && process.platform === "win32" && /^[a-z]:\\/i.test(change.path);
+    const [preDisk, prePlainAnchor] = await Promise.all([
+      diskBefore !== undefined ? safeReadDigestAsync(change.path) : Promise.resolve(undefined),
+      wantPlainAnchor ? directoryAnchorAsync(change.path, anchorRoot) : Promise.resolve(null),
+    ]);
+    if (diskBefore !== undefined && preDisk !== diskBefore) throw new ToolError(TEXTS.targetChanged);
+    // Final synchronous checks immediately before starting the write (never yield between here and apply).
     const blocked = ctx.guard?.();
     if (blocked) throw new ToolError(blocked.output);
     if (ctx.signal?.aborted) throw new ToolError(TEXTS.notRunStopped);
+    if (!ctx.guard && this.location && !this.location.current()) throw new ToolError(TEXTS.targetChanged);
     this.openTarget(change.path);
-    change.targets = [resolvedTarget ?? realPath(change.path)];
-    const anchorRoot = this.rootOf(change.path);
-    const plainCache = (this._root || this)._plainDirs;
-    const rootStat = anchorRoot ? this.location?.rootStat?.(anchorRoot) : undefined;
-    const recordAnchor = () => {
-      if (!anchorRoot) return;
+    // Prefer the fresh resolution from guard(true) when available, else re-resolve live (never reuse a pre-wait realpath).
+    const freshResolved = ctx.guard ? ctx.resolved : undefined;
+    const freshReal = freshResolved?.real ?? realPath(change.path);
+    const freshLeafNative = freshResolved ? !!freshResolved.leafNative : leafNative;
+    change.targets = [freshReal];
+    const isMappedNet = wantPlainAnchor && (isNetwork(resolvedTarget || "") || isNetwork(freshReal));
+    /** @param {boolean} [checkUnchanged] */
+    const recordAnchor = async (checkUnchanged = false) => {
+      if (!anchorRoot) return true;
       if (!change.anchor) {
-        const anchor = destinationAnchor(change.path, anchorRoot, !change.created && !!leafNative);
+        const anchor = destinationAnchor(change.path, anchorRoot, !change.created && freshLeafNative);
         if (anchor) change.anchor = anchor;
       }
-      if (!change.anchor && !change.plainAnchor && process.platform === "win32" && /^[a-z]:\\/i.test(change.path)
-          && (isNetwork(resolvedTarget || "") || isNetwork(change.targets?.[0] || ""))) {
-        const plain = directoryAnchor(change.path, anchorRoot, true, plainCache, rootStat);
-        if (plain) change.plainAnchor = plain;
+      if (!change.anchor && !change.plainAnchor && isMappedNet) {
+        const postPlain = await directoryAnchorAsync(change.path, anchorRoot);
+        if (checkUnchanged && prePlainAnchor && (!postPlain || postPlain.digest !== prePlainAnchor.digest)) {
+          this._invalidatePathCaches();
+          return false;
+        }
+        if (postPlain) change.plainAnchor = postPlain;
+      } else if (checkUnchanged && wantPlainAnchor && prePlainAnchor) {
+        const postPlain = await directoryAnchorAsync(change.path, anchorRoot);
+        if (!postPlain || postPlain.digest !== prePlainAnchor.digest) {
+          this._invalidatePathCaches();
+          return false;
+        }
       }
+      return true;
     };
+    const prevPreDiskVerified = ctx._preDiskVerified;
+    ctx._preDiskVerified = true;
     let mutating = false;
     let saved;
     try {
@@ -3169,13 +3232,13 @@ class WorkspaceTools {
       if (change.created && /** @type {any} */ (error)?.code === "EEXIST") throw new ToolError(TEXTS.targetChanged);
       if (error instanceof UnsavedEdit) {
         change.uncertain = true;
-        recordAnchor();
+        await recordAnchor(false);
         await ctx.onChange?.(change);
         return { failed: true, change, output: error.message, summary: "Check unsaved edit: " + change.shown };
       }
       if (error instanceof SaveUncertain || error instanceof SavedOtherwise) {
         change.uncertain = true;
-        recordAnchor();
+        await recordAnchor(false);
         await ctx.onChange?.(change);
         return { failed: true, change, output: RESULTS.checkSave(change.shown), summary: "Check file: " + change.shown };
       }
@@ -3187,11 +3250,18 @@ class WorkspaceTools {
         throw error;
       }
       change.uncertain = true;
-      recordAnchor();
+      await recordAnchor(false);
+      await ctx.onChange?.(change);
+      return { failed: true, change, output: RESULTS.checkSave(change.shown), summary: "Check file: " + change.shown };
+    } finally {
+      ctx._preDiskVerified = prevPreDiskVerified;
+    }
+    const anchorStable = await recordAnchor(true);
+    if (!anchorStable) {
+      change.uncertain = true;
       await ctx.onChange?.(change);
       return { failed: true, change, output: RESULTS.checkSave(change.shown), summary: "Check file: " + change.shown };
     }
-    recordAnchor();
     // Only a successful commit supplies text evidence. It never goes on the Undo record.
     await ctx.onChange?.(change, SIGNED.test(before) || SIGNED.test(saved) ? undefined : { before, after: saved });
     return null;
@@ -3208,7 +3278,7 @@ class WorkspaceTools {
     const file = ctx.resolved || this.resolve(args.path);
     const { document, text, old, found, diskBefore } = await this.plannedEdit(args, ctx.signal, file);
     // A folder with rules the model hadn't seen when it wrote this: they come back, and the edit waits for its next call.
-    const rules = await this.rulesFirstAsync(file, chat, ctx.signal);
+    const rules = await this.rulesFirstAsync(file, chat, ctx.signal, ctx);
     if (rules) return rules;
     const { start, length, replaced } = found;
     const shiftNote = found.note;
@@ -3293,7 +3363,7 @@ class WorkspaceTools {
     const previous = exists ? (open ? open.getText() : decodeText(/** @type {Buffer} */ (raw))) : "";
     if (previous === null) throw new ToolError(RESULTS.notText(file.shown)); // a binary file: no text to keep for Undo
     if (exists && hash(previous) === hash(content)) return { unchanged: hash(previous), output: RESULTS.sameContent(file.shown), summary: `${file.shown} · unchanged` };
-    const rules = await this.rulesFirstAsync(file, chat, ctx.signal); // as an edit's
+    const rules = await this.rulesFirstAsync(file, chat, ctx.signal, ctx); // as an edit's
     if (rules) return rules;
     // The default editor decoder can be lossy on a legacy single-byte file.
     // Retain an exact reversible backup and use the verified closed-file path.
@@ -4405,39 +4475,6 @@ function parseStatus(text) {
   return out;
 }
 
-/** Derive per-file "+added −removed" (or "binary") counts directly from unified `git diff` output when it fits inline.
- * @param {string} diff @returns {[string, string][]} */
-function countsFromDiff(diff) {
-  /** @type {[string, string][]} */
-  const out = [];
-  let file = "";
-  let added = 0;
-  let removed = 0;
-  let binary = false;
-  let inHunk = false;
-  const flush = () => {
-    if (file) out.push([file, binary ? "binary" : `+${added} −${removed}`]);
-    file = ""; added = 0; removed = 0; binary = false; inHunk = false;
-  };
-  for (const line of diff.split(/\r?\n/)) {
-    if (line.startsWith("diff --git ")) {
-      flush();
-      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-      if (m) file = m[2];
-      continue;
-    }
-    if (!file) continue;
-    if (line.startsWith("rename to ")) { file = line.slice(10); continue; }
-    if (line.startsWith("Binary files ") || line === "GIT binary patch") { binary = true; continue; }
-    if (line.startsWith("@@ ")) { inHunk = true; continue; }
-    if (!inHunk) continue;
-    if (line.startsWith("+")) added++;
-    else if (line.startsWith("-")) removed++;
-  }
-  flush();
-  return out;
-}
-
 /** git diff --numstat -z: path → "+12 −3" ("binary" for binary files). @param {string} text @returns {[string, string][]} */
 function parseNumstat(text) {
   const parts = text.split("\0");
@@ -4493,12 +4530,11 @@ const UNDO_NATIVE_FALLBACK = new Set(["EACCES", "EPERM", "EINVAL", "ENOSYS", "EN
  * @param {string} full @param {string} anchorRoot @param {boolean} [plainOnly]
  * @returns {{depth: number, digest: string} | null}
  */
-function directoryAnchor(full, anchorRoot, plainOnly = false, plainCache = undefined, rootStat = undefined) {
+function directoryAnchor(full, anchorRoot, plainOnly = false) {
   const resolved = path.resolve(full);
   const trustedRoot = anchorRoot && within(resolved, anchorRoot) ? path.resolve(anchorRoot) : "";
   if (!trustedRoot) return null;
   const trustedKey = trustedRoot.toLowerCase();
-  const now = Date.now();
   /** @param {{dev: bigint, ino: bigint, birthtimeNs: bigint}} st */
   const dirId = (st) => st.ino === 0n && process.platform === "win32"
     ? [String(st.dev), "0", "0"]
@@ -4511,12 +4547,7 @@ function directoryAnchor(full, anchorRoot, plainOnly = false, plainCache = undef
     const isTrustedRoot = atKey === trustedKey;
     let lst = null;
     if (!isTrustedRoot) {
-      const cached = plainOnly && plainCache ? plainCache.get(atKey) : undefined;
-      if (cached && now - cached.at < PATH_CACHE_TTL_MS) {
-        lst = { isSymbolicLink: () => false, isDirectory: () => true, dev: cached.dev, ino: cached.ino, birthtimeNs: cached.birthtimeNs };
-      } else {
-        try { lst = fs.lstatSync(at, { bigint: true }); } catch { return null; }
-      }
+      try { lst = fs.lstatSync(at, { bigint: true }); } catch { return null; }
     }
     const tryNative = !plainOnly && (depth === 0 || (lst && lst.isSymbolicLink()) || isTrustedRoot);
     if (tryNative) {
@@ -4536,10 +4567,8 @@ function directoryAnchor(full, anchorRoot, plainOnly = false, plainCache = undef
       if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
       segments.push([path.basename(at) || at, dirId(lst)]);
     } else {
-      let rootSt = plainOnly && rootStat ? { isDirectory: () => true, dev: rootStat.dev, ino: rootStat.ino, birthtimeNs: rootStat.birthtimeNs } : null;
-      if (!rootSt) {
-        try { rootSt = fs.statSync(at, { bigint: true }); } catch { return null; }
-      }
+      let rootSt = null;
+      try { rootSt = fs.statSync(at, { bigint: true }); } catch { return null; }
       if (!rootSt.isDirectory() || (!rootSt.ino && process.platform !== "win32")) return null;
       segments.push([atKey, dirId(rootSt)]);
       const payload = JSON.stringify(["plain", atKey, path.relative(at, resolved).toLowerCase(), segments]);
@@ -4550,6 +4579,49 @@ function directoryAnchor(full, anchorRoot, plainOnly = false, plainCache = undef
     at = up;
   }
   return null;
+}
+
+/** Async parallel counterpart of `directoryAnchor(..., true)`: captures the live directory chain
+ * (every non-root ancestor via `fs.promises.lstat` plus the root via `fs.promises.stat`) in one parallel round-trip,
+ * never consulting cached `_plainDirs` or `rootStat`. Preserves the `ino === 0n` mapped-drive fallback.
+ * @param {string} full @param {string} anchorRoot @returns {Promise<{depth: number, digest: string} | null>} */
+async function directoryAnchorAsync(full, anchorRoot) {
+  const resolved = path.resolve(full);
+  const trustedRoot = anchorRoot && within(resolved, anchorRoot) ? path.resolve(anchorRoot) : "";
+  if (!trustedRoot) return null;
+  const trustedKey = trustedRoot.toLowerCase();
+  /** @type {string[]} */
+  const chain = [];
+  let at = path.dirname(resolved);
+  for (let depth = 0; depth < 128; depth++) {
+    if (at.toLowerCase() === trustedKey) break;
+    chain.push(at);
+    const up = path.dirname(at);
+    if (up === at) return null;
+    at = up;
+  }
+  if (at.toLowerCase() !== trustedKey) return null;
+  /** @param {{dev: bigint, ino: bigint, birthtimeNs: bigint}} st */
+  const dirId = (st) => st.ino === 0n && process.platform === "win32"
+    ? [String(st.dev), "0", "0"]
+    : [String(st.dev), String(st.ino), String(st.birthtimeNs)];
+  try {
+    const [ancStats, rootSt] = await Promise.all([
+      Promise.all(chain.map((dir) => fs.promises.lstat(dir, { bigint: true }))),
+      fs.promises.stat(trustedRoot, { bigint: true }),
+    ]);
+    if (!rootSt.isDirectory() || (!rootSt.ino && process.platform !== "win32")) return null;
+    /** @type {Array<[string, string[]]>} */
+    const segments = [];
+    for (let i = 0; i < chain.length; i++) {
+      const lst = ancStats[i];
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
+      segments.push([path.basename(chain[i]) || chain[i], dirId(lst)]);
+    }
+    segments.push([trustedKey, dirId(rootSt)]);
+    const payload = JSON.stringify(["plain", trustedKey, path.relative(trustedRoot, resolved).toLowerCase(), segments]);
+    return { depth: chain.length, digest: crypto.createHash("sha256").update(payload).digest("hex") };
+  } catch { return null; }
 }
 
 /** Walk `depth` parent folders up from `path.dirname(full)` to reconstruct the recorded anchor root.
@@ -4753,7 +4825,14 @@ async function committedAs(document, file, saved, expected) {
  * @param {() => void} [markMutating] @returns {Promise<string>}
  */
 async function applyAndSaveText(edit, file, document, was, expected, diskBefore, change, ctx, current, markMutating) {
-  // 1. Pre-apply in-memory verification (diskBefore was just read by freshen/writeFile with no wait in between).
+  // 1. Pre-apply verification: recheck disk bytes and pinned scope when commitText didn't already verify them synchronously.
+  if (!ctx?._preDiskVerified) {
+    if (diskBefore !== undefined) {
+      const preDisk = await safeReadDigestAsync(file.full);
+      if (preDisk !== diskBefore) throw new ToolError(TEXTS.targetChanged);
+    }
+    if (file.scopeCurrent && !file.scopeCurrent()) throw new ToolError(TEXTS.targetChanged);
+  }
   if (ctx.signal?.aborted) throw new ToolError(TEXTS.notRunStopped);
   if (document.isClosed || document.getText() !== was) throw new ToolError(TEXTS.targetChanged);
 
@@ -4783,6 +4862,9 @@ async function applyAndSaveText(edit, file, document, was, expected, diskBefore,
     let diskRaw;
     try { diskRaw = await readHandleBytesAsync(file.full); }
     catch { throw new SaveUncertain(RESULTS.checkSave(file.shown)); }
+    if (file.scopeCurrent && !file.scopeCurrent()) {
+      throw new SaveUncertain(RESULTS.checkSave(file.shown));
+    }
     const decoded = await decodeForDocument(document, diskRaw);
     const docText = document.getText();
     if (decoded === null || hash(decoded) !== hash(docText)) {
@@ -4812,13 +4894,14 @@ async function applyAndSaveText(edit, file, document, was, expected, diskBefore,
   if (hash(applied) !== hash(expected)) {
     throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
   }
-  // Run scope (only when not already verified in this uninterrupted dispatch), admission, and open-target checks
-  // before the final async disk-byte sample.
-  const needScopeCheck = !ctx.guard || !!ctx.waitedApproval || !!ctx.reason;
-  if ((needScopeCheck && file.scopeCurrent && !file.scopeCurrent()) || (ctx.checkAdmission && !ctx.checkAdmission())
+  // Verify pinned scope, admission, and active editor BEFORE the async disk sample (so any external writer
+  // racing during scope/tab inspection is caught by the disk sample immediately below), then re-verify all
+  // synchronous invariants AFTER the last await with zero awaits before document.save().
+  if ((file.scopeCurrent && !file.scopeCurrent()) || (ctx.checkAdmission && !ctx.checkAdmission())
     || current() !== document) {
     throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
   }
+  let saveBaseline = diskBefore;
   if (diskBefore !== undefined) {
     let postRaw;
     try { postRaw = await readHandleBytesAsync(file.full); }
@@ -4826,15 +4909,20 @@ async function applyAndSaveText(edit, file, document, was, expected, diskBefore,
     if (hashBytes(postRaw) !== diskBefore) {
       throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
     }
+  } else {
+    saveBaseline = await safeReadDigestAsync(file.full);
   }
-  // Keep only pure in-memory Stop and document state checks after the final handle read.
-  if (ctx.signal?.aborted || document.isClosed || !document.isDirty
+  // Final synchronous checks AFTER the last await and immediately before document.save().
+  if (ctx.signal?.aborted
+    || (file.scopeCurrent && !file.scopeCurrent())
+    || (ctx.checkAdmission && !ctx.checkAdmission())
+    || current() !== document
+    || document.isClosed || !document.isDirty
     || document.version !== appliedVersion || document.getText() !== applied) {
     throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
   }
 
-  // 4. Request VS Code to save. Capture baseline digest for pre-dirty docs so a failed save can detect partial writes.
-  const saveBaseline = diskBefore ?? await safeReadDigestAsync(file.full);
+  // 4. Request VS Code to save.
   let saved = false;
   let saveError = null;
   try {
@@ -5246,8 +5334,9 @@ async function resolvedPathAsync(full, homes, /** @type {AbortSignal|undefined} 
 
 /** Async counterpart of `networkLink`, checking path components strictly top-to-bottom so unchecked links are never traversed.
  * @param {string} full @param {string[]} folders @param {Map<string, any>} [walks]
- * @param {AbortSignal} [signal] @param {Map<string, string>} [reals] */
-async function networkLinkAsync(full, folders, walks, signal = undefined, reals = undefined, plainCache = undefined) {
+ * @param {AbortSignal} [signal] @param {Map<string, string>} [reals]
+ * @param {Map<string, any>} [plainCache] @param {{leafSize?: number, plainInside?: boolean}} [meta] */
+async function networkLinkAsync(full, folders, walks, signal = undefined, reals = undefined, plainCache = undefined, meta = undefined) {
   /** @type {string[] | null} */
   let shares = null;
   /** @type {Map<string, boolean>} */
@@ -5294,8 +5383,8 @@ async function networkLinkAsync(full, folders, walks, signal = undefined, reals 
     if (!memo) walks.set(key, memo = { parts: new Map(), plain: new Map() });
   }
   const now = Date.now();
-  /** @param {string} dir @param {boolean} cacheable @returns {Promise<number | string>} */
-  const look = async (dir, cacheable) => {
+  /** @param {string} dir @param {boolean} cacheable @param {boolean} isLeaf @returns {Promise<number | string>} */
+  const look = async (dir, cacheable, isLeaf) => {
     let st;
     signal?.throwIfAborted();
     try { st = await fs.promises.lstat(dir, { bigint: true }); } catch (err) {
@@ -5303,7 +5392,8 @@ async function networkLinkAsync(full, folders, walks, signal = undefined, reals 
       return /** @type {any} */ (err)?.code === "ENOENT" ? PART.missing : PART.unknown;
     }
     if (!st.isSymbolicLink()) {
-      if (cacheable && plainCache && st.isDirectory()) {
+      if (isLeaf && meta && st.isFile?.() && (typeof st.size === "number" || typeof st.size === "bigint")) meta.leafSize = Number(st.size);
+      if (cacheable && plainCache && st.isDirectory?.()) {
         if (plainCache.size > 512) plainCache.clear();
         plainCache.set(dir.toLowerCase(), { at: now, dev: st.dev, ino: st.ino, birthtimeNs: st.birthtimeNs });
       }
@@ -5324,16 +5414,16 @@ async function networkLinkAsync(full, folders, walks, signal = undefined, reals 
     if (isNetwork(target) && !(await allowedShares()).some((share) => within(target, share))) return PART.refused;
     return target;
   };
-  /** @param {string} dir @param {boolean} cacheable @returns {Promise<number | string>} */
-  const seen = async (dir, cacheable) => {
+  /** @param {string} dir @param {boolean} cacheable @param {boolean} isLeaf @returns {Promise<number | string>} */
+  const seen = async (dir, cacheable, isLeaf) => {
     if (cacheable && plainCache) {
       const cached = plainCache.get(dir.toLowerCase());
       if (cached && now - cached.at < PATH_CACHE_TTL_MS) return PART.plain;
     }
-    if (!memo) return look(dir, cacheable);
+    if (!memo || isLeaf) return look(dir, cacheable, isLeaf);
     let pending = memo.parts.get(dir);
     if (!pending) {
-      pending = look(dir, cacheable);
+      pending = look(dir, cacheable, false);
       memo.parts.set(dir, pending);
     }
     return pending;
@@ -5346,14 +5436,18 @@ async function networkLinkAsync(full, folders, walks, signal = undefined, reals 
     let next = "";
     for (let i = 0; i < parts.length && !next; i++) {
       dir = path.join(dir, parts[i]);
+      const isLeaf = hops === 0 && i === parts.length - 1;
       const cacheable = !!home && i < parts.length - 1;
-      const kind = await seen(dir, cacheable);
+      const kind = await seen(dir, cacheable, isLeaf);
       if (kind === PART.plain) continue;
       if (kind === PART.unknown || kind === PART.missing || kind === PART.volume) return false;
       if (kind === PART.refused || ++hops > 40) return true;
       next = path.join(/** @type {string} */ (kind), ...parts.slice(i + 1));
     }
-    if (!next) return false;
+    if (!next) {
+      if (meta && hops === 0 && home && parts.length > 0 && typeof meta.leafSize === "number") meta.plainInside = true;
+      return false;
+    }
     at = next;
   }
 }
@@ -5375,8 +5469,9 @@ const PART = { plain: 0, missing: 1, unknown: 2, refused: 3, volume: 4 };
  * A Set instead covers only plain ancestors during one synchronous group of reads. Never list an entire folder
  * to check a handful of files, or remember a link, missing entry or error for another read.
  * @param {string} full @param {string[]} folders @param {Map<string, any>|Set<string>} [walks] @param {Map<string, string>} [reals]
+ * @param {Map<string, any>} [plainCache] @param {{leafSize?: number, plainInside?: boolean}} [meta]
  */
-function networkLink(full, folders, walks, reals, plainCache = undefined) {
+function networkLink(full, folders, walks, reals, plainCache = undefined, meta = undefined) {
   /** @type {string[] | null} */
   let shares = null;
   /** @type {Map<string, boolean>} */
@@ -5423,8 +5518,8 @@ function networkLink(full, folders, walks, reals, plainCache = undefined) {
     if (!memo) walks.set(key, memo = { parts: new Map(), plain: new Map() });
   }
   const now = Date.now();
-  /** @param {string} dir @param {boolean} cacheable @returns {number | string} */
-  const look = (dir, cacheable) => {
+  /** @param {string} dir @param {boolean} cacheable @param {boolean} isLeaf @returns {number | string} */
+  const look = (dir, cacheable, isLeaf) => {
     let st;
     try { st = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false }); } catch {
       if (cacheable && plainCache) plainCache.delete(dir.toLowerCase());
@@ -5435,7 +5530,8 @@ function networkLink(full, folders, walks, reals, plainCache = undefined) {
       return PART.missing;
     }
     if (!st.isSymbolicLink()) {
-      if (cacheable && plainCache && st.isDirectory()) {
+      if (isLeaf && meta && st.isFile?.() && (typeof st.size === "number" || typeof st.size === "bigint")) meta.leafSize = Number(st.size);
+      if (cacheable && plainCache && st.isDirectory?.()) {
         if (plainCache.size > 512) plainCache.clear();
         plainCache.set(dir.toLowerCase(), { at: now, dev: st.dev, ino: st.ino, birthtimeNs: st.birthtimeNs });
       }
@@ -5455,19 +5551,19 @@ function networkLink(full, folders, walks, reals, plainCache = undefined) {
     if (isNetwork(target) && !allowedShares().some((share) => within(target, share))) return PART.refused;
     return target;
   };
-  /** @param {string} dir @param {boolean} last @param {boolean} cacheable @returns {number | string} */
-  const seen = (dir, last, cacheable) => {
+  /** @param {string} dir @param {boolean} last @param {boolean} cacheable @param {boolean} isLeaf @returns {number | string} */
+  const seen = (dir, last, cacheable, isLeaf) => {
     if (cacheable && plainCache) {
       const cached = plainCache.get(dir.toLowerCase());
       if (cached && now - cached.at < PATH_CACHE_TTL_MS) return PART.plain;
     }
     if (!last && walks instanceof Set) {
       if (walks.has(dir)) return PART.plain;
-      const kind = look(dir, cacheable);
+      const kind = look(dir, cacheable, false);
       if (kind === PART.plain) walks.add(dir);
       return kind;
     }
-    if (!memo) return look(dir, cacheable);
+    if (!memo) return look(dir, cacheable, isLeaf);
     if (last) {
       // The folder's own entries: any reparse point is listed as a link, so a name listed as written as a plain file
       // or folder isn't one. Any other name is looked at itself: a link, an entry listed with no type (as some file
@@ -5485,7 +5581,7 @@ function networkLink(full, folders, walks, reals, plainCache = undefined) {
       if (plain?.has(path.basename(dir))) return PART.plain;
     }
     let kind = memo.parts.get(dir);
-    if (kind === undefined) memo.parts.set(dir, kind = look(dir, cacheable));
+    if (kind === undefined) memo.parts.set(dir, kind = look(dir, cacheable, isLeaf));
     return kind;
   };
   for (let at = path.resolve(full), hops = 0; ;) {
@@ -5497,14 +5593,18 @@ function networkLink(full, folders, walks, reals, plainCache = undefined) {
     for (let i = 0; i < parts.length && !next; i++) {
       dir = path.join(dir, parts[i]);
       const last = i === parts.length - 1;
+      const isLeaf = hops === 0 && last;
       const cacheable = !!home && !last;
-      const kind = seen(dir, last, cacheable);
+      const kind = seen(dir, last, cacheable, isLeaf);
       if (kind === PART.plain) continue;
       if (kind === PART.unknown || kind === PART.missing || kind === PART.volume) return false;
       if (kind === PART.refused || ++hops > 40) return true;
       next = path.join(/** @type {string} */ (kind), ...parts.slice(i + 1));
     }
-    if (!next) return false;
+    if (!next) {
+      if (meta && hops === 0 && home && parts.length > 0 && typeof meta.leafSize === "number") meta.plainInside = true;
+      return false;
+    }
     at = next;
   }
 }
@@ -5971,6 +6071,51 @@ async function walkFiles(root, pattern, max, { signal, home = root, exclude = {}
     }
   }
   return (found.length ? found : nested).sort();
+}
+
+/** Immutable identity map for user message objects so `_negRules` never reuses stale entries across history rewrites. @type {WeakMap<object, number>} */
+const NEG_MSG_IDS = new WeakMap();
+let negRuleSeq = 0;
+
+/** Probe a candidate instruction file asynchronously; caches negative absence ONLY on definite ENOENT/ENOTDIR
+ * (never on transient share errors like EIO, EBUSY, or EACCES).
+ * @param {string} ruleFile @param {Set<string>|null} negSet @param {string} key */
+function probeRuleFileAsync(ruleFile, negSet, key) {
+  return fs.promises.stat(ruleFile).then(
+    (st) => st.isFile(),
+    (err) => {
+      const code = /** @type {any} */ (err)?.code;
+      if (negSet && (code === "ENOENT" || code === "ENOTDIR")) negSet.add(key);
+      return false;
+    },
+  );
+}
+
+/** Verify live containment of fallback `walkFiles` paths by resolving each unique matched parent directory
+ * asynchronously (bounded concurrency, zero `readdir` double-walk) so mid-walk junction swaps cannot leak outside files.
+ * @param {string} root @param {string[]} files @param {AbortSignal} [signal] @returns {Promise<{fsPath: string}[]>} */
+async function verifyWalkedFiles(root, files, signal) {
+  if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+  if (!files.length) return [];
+  const resolve = (/** @type {string} */ full) => realPathAsync(full, signal).catch(() => "");
+  const realRoot = await resolve(root);
+  if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+  if (!realRoot) return [];
+  const uniqueDirs = [...new Set(files.map((f) => path.dirname(f)))];
+  /** @type {Map<string, boolean>} */
+  const dirOk = new Map();
+  for (let i = 0; i < uniqueDirs.length; i += 8) {
+    if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+    const batch = uniqueDirs.slice(i, i + 8);
+    const ok = await Promise.all(batch.map(async (dir) => {
+      if (!within(dir, root)) return false;
+      const real = dir === root ? realRoot : await resolve(dir);
+      return !!real && within(real, realRoot);
+    }));
+    for (let j = 0; j < batch.length; j++) dirOk.set(batch[j], ok[j]);
+  }
+  if (signal?.aborted) throw new ToolError(RESULTS.stopped);
+  return files.filter((f) => dirOk.get(path.dirname(f))).map((fsPath) => ({ fsPath }));
 }
 
 /**

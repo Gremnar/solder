@@ -18,6 +18,7 @@ const vscodeStub = /** @type {any} */ ({
   Uri: { file: (/** @type {string} */ fsPath) => ({ scheme: "file", fsPath, toString: () => "file://" + fsPath }) },
   RelativePattern: class RelativePattern { constructor(/** @type {any} */ base, /** @type {string} */ pattern) { this.base = base; this.pattern = pattern; } },
   languages: { onDidChangeDiagnostics: () => ({ dispose() {} }), getDiagnostics: () => [] },
+  commands: { executeCommand: async () => [] },
   window: {
     showInformationMessage: async () => undefined,
     showWarningMessage: async () => undefined,
@@ -635,7 +636,7 @@ test("budget-uncertain parallel reads withhold premature green checks and file o
     const childTools = tools.forChat(chat);
     const origRead = childTools.readResolved.bind(childTools);
     childTools.readResolved = async (file, args, c, signal, bytes, ctx) => {
-      if (file.shown === "tiny.txt") await tinyRelease.promise;
+      if (file.shown === "f1.txt") await tinyRelease.promise;
       if (file.shown === "f2.txt") { f2Hit.resolve(); await f2Release.promise; }
       const r = await origRead(file, args, c, signal, bytes, ctx);
       if (file.shown === "f3.txt" || file.shown === "f4.txt" || file.shown === "f5.txt") tailDone++;
@@ -646,7 +647,8 @@ test("budget-uncertain parallel reads withhold premature green checks and file o
     panel.replyFor = async () => ++turn === 1 ? {
       content: "",
       calls: [
-        { id: "p1", name: "read_file", arguments: JSON.stringify({ path: "tiny.txt" }) },
+        // Narrow 1-line read of a 28 KB file: upper bound stays conservative until it finishes small (narrow reads can contain long lines).
+        { id: "p1", name: "read_file", arguments: JSON.stringify({ path: "f1.txt", start_line: 1, end_line: 1 }) },
         { id: "p2", name: "read_file", arguments: JSON.stringify({ path: "f2.txt" }) },
         { id: "p3", name: "read_file", arguments: JSON.stringify({ path: "f3.txt" }) },
         { id: "p4", name: "read_file", arguments: JSON.stringify({ path: "f4.txt" }) },
@@ -660,11 +662,11 @@ test("budget-uncertain parallel reads withhold premature green checks and file o
     await f2Hit.promise;
     await until(() => tailDone === 3);
     await sleep(30);
-    // While both p1 and p2 are held, worst(p5) = 40256 + 40256 + 30037 + 30037 > 110000 -> p5 held.
+    // While both p1 (28 KB file) and p2 (28 KB file) are held, worst(p5) = 31024 + 31024 + 30037 + 30037 > 110000 -> p5 held.
     let mid = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
-    assert.equal(mid[4].pending, true, "p5 held while both p1 and p2 are unknown");
+    assert.equal(mid[4].pending, true, "p5 held while both p1 and p2 have large upper bounds");
 
-    // Releasing p1 (tiny, 7 chars) while p2 stays held makes worst(p5) = 7 + 40256 + 60074 = 100337 < 110000 -> p5 promotes!
+    // Releasing p1 (1-line read, ~20 chars) while p2 stays held makes worst(p5) < 110000 -> p5 promotes!
     tinyRelease.resolve();
     const promoted = await until(() => {
       const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
@@ -753,4 +755,128 @@ test("8-call parallel read_file batch emits live checkmarks for #4..#8 before #1
   assert.equal(toolMsgs.length, 8);
   const ruleOwners = toolMsgs.filter((m) => /Subfolder rule for batch\./.test(m.content)).map((m) => m.tool_call_id);
   assert.deepEqual(ruleOwners, ["c1"], "first eligible read in request order still claims subfolder AGENTS.md once");
+});
+
+test("P2-1/P2-2/P3-3 regressions: genuine 30k overflow holds #5..#8, overflowed self-read never consumes rule, mixed search defers rules, single-file symbols keeps rules, and held first realpath does not block siblings", async (t) => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "solder-bp-p2p3-"));
+  t.after(() => { activeWs = ""; fs.rmSync(root, { recursive: true, force: true, maxRetries: 4 }); });
+  const bigBody = Array.from({ length: 1000 }, (_, i) => `LINE_${String(i + 1).padStart(4, "0")}_ABCDEFGHIJKLMNOPQ`).join("\n");
+  for (let i = 1; i <= 4; i++) fs.writeFileSync(path.join(root, `big${i}.txt`), `BIG_${i}\n` + bigBody);
+  const sub = path.join(root, "sub");
+  fs.mkdirSync(sub, { recursive: true });
+  fs.writeFileSync(path.join(sub, "AGENTS.md"), "SUB_RULE_UNIQUE\n");
+  for (let i = 1; i <= 8; i++) fs.writeFileSync(path.join(sub, `s${i}.ps1`), `function Invoke-Item${i} { return ${i} }\n`);
+
+  // 1. P2-1 + P2-2: 4 x 30 KB reads (1..3 gated) + 5th self-read of sub/AGENTS.md -> #5 stays held (no false green check,
+  //    no sendStepOutput leak), and when overflowed to Not run, sub/AGENTS.md is NOT falsely committed to agentsSeen!
+  {
+    const { panel, chat, tools, posted } = makeHarness(root);
+    const childTools = tools.forChat(chat);
+    const gates = [1, 2, 3].map(() => gate());
+    const origRead = childTools.readResolved.bind(childTools);
+    childTools.readResolved = async (file, args, c, signal, bytes, ctx) => {
+      const m = /^big([123])\.txt$/.exec(file.shown);
+      if (m) await gates[Number(m[1]) - 1].promise;
+      return origRead(file, args, c, signal, bytes, ctx);
+    };
+    panel.toolsFor = () => childTools;
+    let turn = 0;
+    panel.replyFor = async () => ++turn === 1 ? {
+      content: "",
+      calls: [
+        { id: "o1", name: "read_file", arguments: JSON.stringify({ path: "big1.txt" }) },
+        { id: "o2", name: "read_file", arguments: JSON.stringify({ path: "big2.txt" }) },
+        { id: "o3", name: "read_file", arguments: JSON.stringify({ path: "big3.txt" }) },
+        { id: "o4", name: "read_file", arguments: JSON.stringify({ path: "big4.txt" }) },
+        { id: "o5", name: "read_file", arguments: JSON.stringify({ path: "sub/AGENTS.md" }) },
+      ],
+      finishReason: "tool_calls", usage: { prompt_tokens: 50, completion_tokens: 20 }, ms: 5,
+    } : { content: "Done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 80, completion_tokens: 5 }, ms: 5 };
+    const run = panel.beginRun(chat, { tools: childTools });
+    const exec = panel.executeRun(run, () => run.engine.ask(chat, "Overflow test"));
+    const mid = await until(() => {
+      const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+      return steps.length === 5 && !steps[3].pending && steps[4].held ? steps : null;
+    });
+    assert.ok(mid, "P2-1: big4 settles while overflow-bound #5 stays truthfully held");
+    assert.equal(mid[4].pending, true);
+    assert.equal(mid[4].held, true);
+    panel.sendStepOutput("o5");
+    assert.equal(posted.findLast((m) => m.type === "stepOutput" && m.id === "o5")?.output, "", "P2-1: held row leaks no output");
+    for (const g of gates) g.resolve();
+    await exec;
+    const o5Msg = chat.messages.find((m) => m.tool_call_id === "o5");
+    assert.equal(o5Msg?.meta?.failed, true);
+    assert.ok(!(chat.agentsSeen || []).includes(path.join(sub, "AGENTS.md").toLowerCase()), "P2-2: overflowed self-read never consumes selfRuleKey without delivery");
+  }
+
+  // 2. P2-2: Mixed batch (gated read #1 + fast search #2) still delivers folder rule to read #1 in request order;
+  //    single-file symbols outline still delivers its explicit folder's AGENTS.md.
+  {
+    const { panel, chat, tools } = makeHarness(root);
+    const childTools = tools.forChat(chat);
+    const r1Gate = gate();
+    const origRead = childTools.readResolved.bind(childTools);
+    childTools.readResolved = async (file, args, c, signal, bytes, ctx) => {
+      if (file.shown === "sub/s1.ps1") await r1Gate.promise;
+      return origRead(file, args, c, signal, bytes, ctx);
+    };
+    panel.toolsFor = () => childTools;
+    let turn = 0;
+    panel.replyFor = async () => ++turn === 1 ? {
+      content: "",
+      calls: [
+        { id: "m1", name: "read_file", arguments: JSON.stringify({ path: "sub/s1.ps1" }) },
+        { id: "m2", name: "search", arguments: JSON.stringify({ query: "Invoke-Item2", path: "sub" }) },
+      ],
+      finishReason: "tool_calls", usage: { prompt_tokens: 40, completion_tokens: 10 }, ms: 5,
+    } : { content: "Done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 60, completion_tokens: 5 }, ms: 5 };
+    const run = panel.beginRun(chat, { tools: childTools });
+    const exec = panel.executeRun(run, () => run.engine.ask(chat, "Mixed batch"));
+    await until(() => {
+      const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+      return steps.length === 2 && !steps[1].pending;
+    });
+    r1Gate.resolve();
+    await exec;
+    const owners = chat.messages.filter((m) => m.role === "tool" && /SUB_RULE_UNIQUE/.test(m.content)).map((m) => m.tool_call_id);
+    assert.deepEqual(owners, ["m1"], "P2-2: read #1 claims folder rule ahead of faster search #2");
+
+    // Single-file symbols outline preserves its explicit folder's AGENTS.md.
+    const freshChat = Engine.newChat();
+    const symRes = await childTools.run("symbols", { path: "sub/s1.ps1" }, { chat: freshChat, signal: new AbortController().signal });
+    assert.match(String(symRes.keep || ""), /SUB_RULE_UNIQUE/, "P2-2: single-file symbols outline preserves folder rules");
+  }
+
+  // 3. P3-3: Holding fs.promises.realpath on call #1 does not stall calls #2..#8 in preflight.
+  {
+    const { panel, chat, tools } = makeHarness(root);
+    const childTools = tools.forChat(chat);
+    panel.toolsFor = () => childTools;
+    const realGate = gate();
+    const origPReal = fs.promises.realpath;
+    t.mock.method(fs.promises, "realpath", async (/** @type {any} */ p, /** @type {any[]} */ ...rest) => {
+      if (String(p).endsWith("s1.ps1")) await realGate.promise;
+      return origPReal.call(fs.promises, p, ...rest);
+    });
+    try {
+      let turn = 0;
+      panel.replyFor = async () => ++turn === 1 ? {
+        content: "",
+        calls: Array.from({ length: 8 }, (_, i) => ({ id: `pf${i + 1}`, name: "read_file", arguments: JSON.stringify({ path: `sub/s${i + 1}.ps1` }) })),
+        finishReason: "tool_calls", usage: { prompt_tokens: 50, completion_tokens: 20 }, ms: 5,
+      } : { content: "Done.", calls: [], finishReason: "stop", usage: { prompt_tokens: 80, completion_tokens: 5 }, ms: 5 };
+      const run = panel.beginRun(chat, { tools: childTools });
+      const exec = panel.executeRun(run, () => run.engine.ask(chat, "Preflight non-blocking"));
+      const mid = await until(() => {
+        const steps = panel.items().items.filter((/** @type {any} */ i) => i.kind === "step");
+        return steps.length === 8 && steps[0].running && steps.slice(1).every((/** @type {any} */ s) => !s.pending && !s.failed) ? steps : null;
+      });
+      assert.ok(mid, "P3-3: calls #2..#8 finish live while call #1 realpath is held");
+      realGate.resolve();
+      await exec;
+    } finally {
+      t.mock.restoreAll();
+    }
+  }
 });
