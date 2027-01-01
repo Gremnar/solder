@@ -27,62 +27,57 @@ function aroundMatch(line, pattern) {
 }
 
 /**
- * Whether a JS regex pattern can positively match CR (\r, \x0d, \u000d, \u{d}, \cM, or raw CR)
- * outside a negated character class (`[^...]`), matching ripgrep's `--crlf` vs explicit-CR retry split.
+ * Whether a non-Unicode JS regex pattern contains a CR-only match (`\r`, `\x0d`, `\u000d`, `\cM`,
+ * raw CR, or a positive character class whose only members are CR atoms such as `[\r]`).
+ * Negated classes (`[^...]`) and mixed classes (`[\r ]`, `[\rX]`) return false to match ripgrep's
+ * `--crlf` handling, where only CR-only atoms trigger the non-`--crlf` retry.
  * @param {string} pattern
  */
 function patternMatchesCr(pattern) {
-  let inClass = false;
-  let negated = false;
-  for (let i = 0; i < pattern.length; i++) {
+  /** Read one regex atom at `pos`, returning `{ next, isCr }`. @param {number} pos */
+  const readAtom = (pos) => {
+    const ch = pattern[pos];
+    if (ch === "\r") return { next: pos + 1, isCr: true };
+    if (ch !== "\\") return { next: pos + 1, isCr: false };
+    if (pos + 1 >= pattern.length) return { next: pos + 1, isCr: false };
+    const esc = pattern[pos + 1];
+    if (esc === "r") return { next: pos + 2, isCr: true };
+    if (esc === "x" && /^0d/i.test(pattern.slice(pos + 2, pos + 4))) return { next: pos + 4, isCr: true };
+    if (esc === "u" && /^000d/i.test(pattern.slice(pos + 2, pos + 6))) return { next: pos + 6, isCr: true };
+    if (esc === "c" && (pattern[pos + 2] === "M" || pattern[pos + 2] === "m")) return { next: pos + 3, isCr: true };
+    return { next: pos + 2, isCr: false };
+  };
+
+  for (let i = 0; i < pattern.length;) {
     const ch = pattern[i];
-    if (ch === "\\") {
-      if (i + 1 >= pattern.length) break;
-      const next = pattern[i + 1];
-      const active = !inClass || !negated;
-      if (next === "r") {
-        if (active) return true;
-        i += 1;
-        continue;
-      }
-      if (next === "x" && /^0d/i.test(pattern.slice(i + 2, i + 4))) {
-        if (active) return true;
-        i += 3;
-        continue;
-      }
-      if (next === "u") {
-        const brace = /^\{0*d\}/i.exec(pattern.slice(i + 2));
-        if (brace) {
-          if (active) return true;
-          i += 1 + brace[0].length;
-          continue;
-        }
-        if (/^000d/i.test(pattern.slice(i + 2, i + 6))) {
-          if (active) return true;
-          i += 5;
-          continue;
-        }
-      }
-      if (next === "c" && (pattern[i + 2] === "M" || pattern[i + 2] === "m")) {
-        if (active) return true;
-        i += 2;
-        continue;
-      }
+    if (ch === "[") {
       i += 1;
-      continue;
-    }
-    if (!inClass && ch === "[") {
-      inClass = true;
-      negated = pattern[i + 1] === "^";
+      const negated = pattern[i] === "^";
       if (negated) i += 1;
+      let classHasCr = false;
+      let classHasNonCr = false;
+      while (i < pattern.length && pattern[i] !== "]") {
+        const first = readAtom(i);
+        i = first.next;
+        // Handle character-class range (e.g. [\r-z] covers non-CR characters unless both endpoints are CR).
+        if (pattern[i] === "-" && i + 1 < pattern.length && pattern[i + 1] !== "]") {
+          const end = readAtom(i + 1);
+          i = end.next;
+          if (first.isCr && end.isCr) classHasCr = true;
+          else classHasNonCr = true;
+        } else if (first.isCr) {
+          classHasCr = true;
+        } else {
+          classHasNonCr = true;
+        }
+      }
+      if (i < pattern.length && pattern[i] === "]") i += 1;
+      if (!negated && classHasCr && !classHasNonCr) return true;
       continue;
     }
-    if (inClass && ch === "]") {
-      inClass = false;
-      negated = false;
-      continue;
-    }
-    if (ch === "\r" && (!inClass || !negated)) return true;
+    const atom = readAtom(i);
+    if (atom.isCr) return true;
+    i = atom.next;
   }
   return false;
 }

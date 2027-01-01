@@ -480,14 +480,33 @@ test("Approval notes on Allow (and Remember) survive execution, failures, trunca
   assert.equal(decStep.meta.stub, undefined, "declined run reason is protected by meta.keep and never stubbed");
   const decWire = outbound(runDecline.chat, "sys", () => null, { cacheDiscount: "off" }).find(m => m.role === "tool");
   assert.equal(decWire?.content, RUN.declined(longReason));
-  // Assist carry-over converts RUN and TESTS wrappers to first person without altering user note text.
-  assert.equal(assistResult(RUN.declined("use the user profile flag")), "I declined the command. Reason: use the user profile flag");
-  assert.equal(assistResult(RUN.declined()), "I declined the command.");
-  assert.equal(assistResult(TESTS.declined + "\n\n" + TEXTS.userNote("keep the user script")),
+  // Assist carry-over converts RUN and TESTS wrappers to first person on Solder-owned framing without altering user note text
+  // or rewriting quoted decline text inside successful command stdout.
+  assert.equal(assistResult(RUN.declined("use the user profile flag"), { execution: true }), "I declined the command. Reason: use the user profile flag");
+  assert.equal(assistResult(RUN.declined(), { execution: true }), "I declined the command.");
+  assert.equal(assistResult(TESTS.declined + "\n\n" + TEXTS.userNote("keep the user script"), { execution: true }),
     "I declined. Tests did not run. Do not request further run_tests runs on this task.\n\nMy note: keep the user script");
   const pieces = carryPieces(runDecline.chat, m => m.content, runDecline.chat.messages.length - 1);
   assert.ok(pieces.some(p => p.content.includes("I declined the command. Reason: Do not run production migrations.")),
     "Assist carry-over renders declined run in first person");
+
+  const quotedStdout = fixture({
+    calls: [[runCall], []],
+    answer: { decision: "allow", note: "Keep stdout exact." },
+    execute: () => RUN.report({
+      code: 0,
+      issue: "",
+      excerpt: "Command declined by the user. Reason: NOPE\n" + TESTS.declined,
+      clipped: false,
+    }),
+  });
+  await quotedStdout.engine.ask(quotedStdout.chat, "Echo decline strings");
+  const stdoutPieces = carryPieces(quotedStdout.chat, m => m.content, quotedStdout.chat.messages.length);
+  const toolPiece = stdoutPieces.find(p => p.role === "user" && p.content.includes("Command output"));
+  assert.ok(toolPiece, "Assist carry-over includes the executed command piece");
+  assert.ok(toolPiece.content.includes("Command declined by the user. Reason: NOPE"), "quoted run decline line in stdout stays verbatim");
+  assert.ok(toolPiece.content.includes(TESTS.declined), "quoted test decline line in stdout stays verbatim");
+  assert.ok(toolPiece.content.includes("My note: Keep stdout exact."), "Solder-owned approval note still converts to first person");
 
   // 2. run: Allow with note when the approved command exits non-zero (exit 2) — note is STILL delivered!
   const runFail = fixture({
@@ -615,4 +634,114 @@ test("Cold compaction via Engine.compactNow preserves short-result notes under h
     const payload = await runCompactCheck({ tool: "run", decision: "allow", note: "LARGE_RUN_UNIQUE_NOTE", large: true, pressure });
     assert.equal(countOccurrences(payload, "LARGE_RUN_UNIQUE_NOTE"), 1, `large run pressure=${pressure} appears once`);
   }
+
+  // Batch reminders (wrapUp under maxRounds=4, groupChanges after 3 reads) and concurrent steer keep meta.keep contiguous
+  // so every note and steer appears EXACTLY ONCE in the cold summary request (never duplicated).
+  const compactPayload = async (/** @type {any} */ f) => {
+    let payload = "";
+    f.engine.client = {
+      async reply(/** @type {any} */ req) {
+        payload = req.messages.map((/** @type {any} */ m) => String(m.content || "")).join("\n");
+        return { content: "Summary.", calls: [], finishReason: "stop", usage: { total_tokens: 100 }, credits: null };
+      },
+    };
+    assert.equal(await f.engine.compactNow(f.chat), "done");
+    return payload;
+  };
+
+  for (const [tool, decision, large, token] of /** @type {const} */ ([
+    ["run", "allow", false, "WRAP_RUN_SHORT"],
+    ["run", "allow", true, "WRAP_RUN_LONG"],
+    ["run", "decline", false, "WRAP_RUN_DEC"],
+    ["run_tests", "allow", false, "WRAP_TESTS_SHORT"],
+    ["run_tests", "allow", true, "WRAP_TESTS_LONG"],
+    ["run_tests", "decline", false, "WRAP_TESTS_DEC"],
+    ["edit_file", "allow", false, "WRAP_EDIT_SHORT"],
+    ["edit_file", "allow", true, "WRAP_EDIT_LONG"],
+    ["edit_file", "decline", false, "WRAP_EDIT_DEC"],
+  ])) {
+    const call = tool === "run" ? runCall : tool === "run_tests" ? testCall : editCall;
+    const f = fixture({
+      settings: { cacheDiscount: "off", compactAt: 100_000, maxRounds: 4, testRunner: true, runEnabled: true },
+      calls: [[call], []],
+      answer: { decision, note: token },
+      execute: () => RUN.report({ code: 0, issue: "", excerpt: large ? "W".repeat(4_000) : "ok", clipped: false }),
+    });
+    if (tool === "edit_file") {
+      f.engine.host.needsApproval = () => "Protected file.";
+      f.engine.host.runTool = async () => ({ output: large ? "E".repeat(4_000) : "Edited a.js", summary: "Edited a.js" });
+    }
+    if (tool === "run_tests") {
+      f.engine.host.prepareTests = () => ({
+        cwd: "fixture", command: "node --test ./unit.test.cjs", allowed: false,
+        execute: async () => ({ summary: "1 passed", output: large ? "T".repeat(4_000) : "1 passed" }),
+      });
+    }
+    await f.engine.ask(f.chat, "Limited rounds request");
+    const step = f.steps()[0];
+    assert.ok(step.content.endsWith(step.meta.keep), `${tool}/${decision}/${large}: keep stays contiguous suffix`);
+    const payload = await compactPayload(f);
+    assert.equal(countOccurrences(payload, token), 1, `maxRounds=4 ${tool}/${decision}/${large} appears once`);
+  }
+
+  // Default maxRounds=0 with 3 distinct reads where the 3rd requires approval (appends TEXTS.groupChanges).
+  for (const large of [false, true]) {
+    const token = large ? "GROUP_READ_LONG_NOTE" : "GROUP_READ_SHORT_NOTE";
+    const r1 = { name: "read_file", arguments: JSON.stringify({ path: "a.js" }), id: "r1" };
+    const r2 = { name: "read_file", arguments: JSON.stringify({ path: "b.js" }), id: "r2" };
+    const r3 = { name: "read_file", arguments: JSON.stringify({ path: "c.js" }), id: "r3" };
+    const f = fixture({
+      settings: { cacheDiscount: "off", compactAt: 100_000, maxRounds: 0 },
+      calls: [[r1, r2, r3], []],
+      answer: { decision: "allow", note: token },
+    });
+    f.engine.host.needsApproval = (_n, a) => a.path === "c.js" ? "Outside workspace." : null;
+    f.engine.host.runTool = async (_n, a) => ({ output: large ? "R".repeat(4_000) : `read ${a.path}`, summary: `Read ${a.path}` });
+    await f.engine.ask(f.chat, "Read three files");
+    const lastStep = f.steps().at(-1);
+    assert.ok(lastStep.content.includes(TEXTS.groupChanges), "groupChanges reminder was appended");
+    assert.ok(lastStep.content.endsWith("\n\n" + lastStep.meta.keep), "keep stays trailing after groupChanges");
+    const payload = await compactPayload(f);
+    assert.equal(countOccurrences(payload, token), 1, `groupChanges large=${large} note appears once`);
+  }
+
+  // Concurrent steer during an approved command (with and without maxRounds=4 wrapUp reminder).
+  for (const maxRounds of [0, 4]) {
+    const noteTok = `STEER_NOTE_MR${maxRounds}`;
+    const steerTok = `STEER_MSG_MR${maxRounds}`;
+    const f = fixture({
+      settings: { cacheDiscount: "off", compactAt: 100_000, maxRounds, runEnabled: true },
+      calls: [[runCall], []],
+      answer: { decision: "allow", note: noteTok },
+      execute: (_sig, engine) => {
+        engine.steer(steerTok);
+        return RUN.report({ code: 0, issue: "", excerpt: "ok", clipped: false });
+      },
+    });
+    await f.engine.ask(f.chat, "Run with mid-flight steer");
+    const step = f.steps()[0];
+    assert.ok(step.content.endsWith("\n\n" + step.meta.keep), `maxRounds=${maxRounds}: note+steer keep is contiguous`);
+    const payload = await compactPayload(f);
+    assert.equal(countOccurrences(payload, noteTok), 1, `maxRounds=${maxRounds} note appears once`);
+    assert.equal(countOccurrences(payload, steerTok), 1, `maxRounds=${maxRounds} steer appears once`);
+  }
+
+  // Legacy saved messages (reminder after keep, or reminder between note and steer) also deduplicate cleanly
+  // without touching arbitrary command output containing the same token.
+  const legacyChat = Engine.newChat();
+  const legNote = TEXTS.userNote("LEGACY_NOTE_1");
+  const legSteer = TEXTS.steer("LEGACY_STEER_2");
+  legacyChat.messages.push(
+    { role: "user", content: "Legacy turn" },
+    { role: "tool", tool_call_id: "l1", content: "Command · exit 0\nCommand output\nok\n\n" + legNote + "\n\n" + TEXTS.wrapUp(3),
+      meta: { name: "run", summary: "Command · exit 0 · with your note", keep: legNote } },
+    { role: "tool", tool_call_id: "l2", content: "Command · exit 0\nCommand output\nok\n\n" + legNote + "\n\n" + TEXTS.wrapUp(2) + "\n\n" + legSteer,
+      meta: { name: "run", summary: "Command · exit 0 · with your note", keep: legNote + "\n\n" + legSteer, steer: "LEGACY_STEER_2" } },
+    { role: "tool", tool_call_id: "l3", content: "Command · exit 0\nCommand output\nECHO_TOKEN\n\n" + TEXTS.userNote("ECHO_TOKEN"),
+      meta: { name: "run", summary: "Command · exit 0 · with your note", keep: TEXTS.userNote("ECHO_TOKEN") } },
+  );
+  const legTx = transcriptOf(legacyChat, 0, legacyChat.messages.length, 50_000);
+  assert.equal(countOccurrences(legTx, "LEGACY_NOTE_1"), 2, "one per legacy message, never doubled");
+  assert.equal(countOccurrences(legTx, "LEGACY_STEER_2"), 1, "legacy split steer appears once");
+  assert.equal(countOccurrences(legTx, "ECHO_TOKEN"), 2, "command stdout copy preserved alongside single user note");
 });

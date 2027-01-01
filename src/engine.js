@@ -1745,20 +1745,37 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       batchDirty = true;
     }
     if (last) {
-      const notes = [];
+      const reminders = [];
       // A Tool-lane reply that read several files: the edits that follow came one a reply (seven steps for five files,
       // each resending the chat), so the model is told once a task that independent ones can go together.
-      if (!signal.aborted && this._groupCue(chat, calls, added, parsedAll)) { notes.push(TEXTS.groupChanges); last.meta.groupCue = true; }
-      if (roundsLeft <= WRAP_UP_ROUNDS && !signal.aborted) notes.push(TEXTS.wrapUp(roundsLeft)); // not on a step you stopped
+      if (!signal.aborted && this._groupCue(chat, calls, added, parsedAll)) { reminders.push(TEXTS.groupChanges); last.meta.groupCue = true; }
+      if (roundsLeft <= WRAP_UP_ROUNDS && !signal.aborted) reminders.push(TEXTS.wrapUp(roundsLeft)); // not on a step you stopped
+      let steerContent = "";
       if (this.steers.length && !signal.aborted) {
         const { text, content } = this._takeSteer();
-        notes.push(content);
+        steerContent = content;
         last.meta.steer = text;
-        last.meta.keep = [last.meta.keep, content].filter(Boolean).join("\n\n");
         this.emit({ type: "steer-sent", chat: chat.id, text });
       }
-      if (notes.length) {
-        last.content += "\n\n" + notes.join("\n\n");
+      if (reminders.length || steerContent) {
+        const prevKeep = typeof last.meta?.keep === "string" && last.meta.keep ? last.meta.keep : "";
+        let body = last.content;
+        let hadTrailingKeep = false;
+        if (prevKeep) {
+          if (body === prevKeep) { body = ""; hadTrailingKeep = true; }
+          else if (body.endsWith("\n\n" + prevKeep)) { body = body.slice(0, body.length - prevKeep.length - 2); hadTrailingKeep = true; }
+        }
+        if (reminders.length) {
+          const rem = reminders.join("\n\n");
+          body = body ? body + "\n\n" + rem : rem;
+        }
+        const nextKeep = [prevKeep, steerContent].filter(Boolean).join("\n\n");
+        if (steerContent) last.meta.keep = nextKeep;
+        if (hadTrailingKeep) {
+          last.content = body ? body + "\n\n" + nextKeep : nextKeep;
+        } else {
+          last.content = [body, steerContent].filter(Boolean).join("\n\n");
+        }
         batchDirty = true;
       }
     }
@@ -4219,6 +4236,64 @@ function sizeOf(message, earlier = false, imageUrl) {
     + estimate(JSON.stringify(calls || "")) + 4;
 }
 
+const WRAP_UP_RE = /^\d+ more repl(?:y|ies) with tool calls left for this message: finish up, then say what's done\.$/;
+
+/**
+ * Split any trailing Solder batch reminders (`groupChanges` / `wrapUp`) off a saved tool message tail.
+ * @param {string} text
+ */
+function splitTrailingReminders(text) {
+  /** @type {string[]} */
+  const trailing = [];
+  let cur = text;
+  for (;;) {
+    const cut = cur.lastIndexOf("\n\n");
+    const tail = cut >= 0 ? cur.slice(cut + 2) : cur;
+    if (tail === TEXTS.groupChanges || tail === TEXTS.wrapUp(0) || WRAP_UP_RE.test(tail)) {
+      trailing.unshift(tail);
+      cur = cut >= 0 ? cur.slice(0, cut) : "";
+      continue;
+    }
+    break;
+  }
+  return { head: cur, trailing };
+}
+
+/**
+ * Remove only the attached `meta.keep` block from a tool message's content for `transcriptOf()`,
+ * handling both contiguous trailing `keep` (current format) and legacy saved messages where a
+ * batch reminder (`groupChanges` / `wrapUp`) sat after `keep` or between an earlier note and a steer.
+ * Never performs global substring deduplication over arbitrary tool output.
+ * @param {string} content @param {string} keep @param {string} [steerText]
+ */
+function stripAttachedKeep(content, keep, steerText) {
+  if (content === keep) return "";
+  if (content.endsWith("\n\n" + keep)) return content.slice(0, content.length - keep.length - 2);
+  if (content.endsWith(keep)) return content.slice(0, content.length - keep.length).trimEnd();
+  // Legacy shape 1: <body?>\n\n<keep>\n\n<reminders>
+  const { head, trailing } = splitTrailingReminders(content);
+  if (trailing.length) {
+    if (head === keep) return trailing.join("\n\n");
+    if (head.endsWith("\n\n" + keep)) return [head.slice(0, head.length - keep.length - 2), ...trailing].filter(Boolean).join("\n\n");
+  }
+  // Legacy shape 2: <body?>\n\n<priorKeep>\n\n<reminders>\n\n<steer>
+  if (typeof steerText === "string" && steerText) {
+    const steerBlock = TEXTS.steer(steerText);
+    if (keep.endsWith("\n\n" + steerBlock) && content.endsWith("\n\n" + steerBlock)) {
+      const priorKeep = keep.slice(0, keep.length - steerBlock.length - 2);
+      const beforeSteer = content.slice(0, content.length - steerBlock.length - 2);
+      const split = splitTrailingReminders(beforeSteer);
+      if (split.trailing.length) {
+        if (split.head === priorKeep) return split.trailing.join("\n\n");
+        if (split.head.endsWith("\n\n" + priorKeep)) {
+          return [split.head.slice(0, split.head.length - priorKeep.length - 2), ...split.trailing].filter(Boolean).join("\n\n");
+        }
+      }
+    }
+  }
+  return content;
+}
+
 /**
  * The older part of a chat as plain text, for the summary request. What you said (and the earlier
  * summary) is never dropped to make room; tool calls and results are shortened, and if it's still too
@@ -4263,14 +4338,9 @@ function transcriptOf(chat, start, end, budget) {
       }
       const replaced = !!(message.meta?.superseded || message.meta?.writtenOver || (message.meta?.failed && message.meta?.stub));
       const keep = typeof message.meta?.keep === "string" && message.meta.keep.trim() ? message.meta.keep : "";
-      // Strip the trailing `meta.keep` suffix before shortening/discarding disposable tool output so
-      // approval notes and folder rules appear exactly once at user-text priority (`yours: true`).
-      let body = String(message.content || "");
-      if (keep) {
-        if (body === keep) body = "";
-        else if (body.endsWith("\n\n" + keep)) body = body.slice(0, body.length - keep.length - 2);
-        else if (body.endsWith(keep)) body = body.slice(0, body.length - keep.length).trimEnd();
-      }
+      // Strip only the actual attached `meta.keep` block (never arbitrary command output) before
+      // shortening/discarding disposable tool output so notes and steers appear once at `yours: true`.
+      const body = keep ? stripAttachedKeep(String(message.content || ""), keep, message.meta?.steer) : String(message.content || "");
       if (replaced || body) {
         parts.push({ text: `Result: ${replaced ? `(${message.meta.summary})` : short(body, 1500)}`, yours: false });
       }

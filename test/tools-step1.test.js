@@ -384,11 +384,22 @@ for (const [engine, rg] of ENGINES) {
       const filesCr = await tools.run("search", { query: "same\\r", regex: true, path: "cr", files_only: true }, /** @type {any} */ ({ chat, signal }));
       assert.equal(filesCr.output, "cr/crlf-eol.txt (3)\ncr/crlf-noeol.txt (2)");
 
-      // 5. Hex CR escape (\x0d) matches identically, while negated class (^[^\r\n]+$) still matches both CRLF and LF.
+      // 5. Hex CR escape (\x0d) and CR-only class ([\r]) match identically, while negated class (^[^\r\n]+$)
+      //    and mixed CR classes (^same$|^other[\r ], ^same$|^other[\rX]) match ripgrep's exact line identities.
       const hexCr = await tools.run("search", { query: "same\\x0d", regex: true, path: "cr", files_only: true }, /** @type {any} */ ({ chat, signal }));
       assert.equal(hexCr.output, "cr/crlf-eol.txt (3)\ncr/crlf-noeol.txt (2)");
+      const clsCr = await tools.run("search", { query: "same[\\r]", regex: true, path: "cr", files_only: true }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(clsCr.output, "cr/crlf-eol.txt (3)\ncr/crlf-noeol.txt (2)");
       const negClass = await tools.run("search", { query: "^[^\\r\\n]+$", regex: true, path: "cr", files_only: true }, /** @type {any} */ ({ chat, signal }));
       assert.equal(negClass.output, "cr/crlf-eol.txt (4)\ncr/crlf-noeol.txt (3)\ncr/lf-eol.txt (3)\ncr/lf-noeol.txt (2)");
+
+      fs.writeFileSync(path.join(ws, "cr", "mix.txt"), Buffer.from("same\r\nother\r\nsame\nsame", "utf8"));
+      const mixedSpace = await tools.run("search", { query: "^same$|^other[\\r ]", regex: true, path: "cr/mix.txt" }, /** @type {any} */ ({ chat, signal }));
+      assert.deepEqual(mixedSpace.output.split("\n"), ["cr/mix.txt:1:same", "cr/mix.txt:3:same", "cr/mix.txt:4:same"]);
+      const mixedChar = await tools.run("search", { query: "^same$|^other[\\rX]", regex: true, path: "cr/mix.txt" }, /** @type {any} */ ({ chat, signal }));
+      assert.deepEqual(mixedChar.output.split("\n"), ["cr/mix.txt:1:same", "cr/mix.txt:3:same", "cr/mix.txt:4:same"]);
+      const crOnlyClass = await tools.run("search", { query: "^same$|^other[\\r]", regex: true, path: "cr/mix.txt" }, /** @type {any} */ ({ chat, signal }));
+      assert.deepEqual(crOnlyClass.output.split("\n"), ["cr/mix.txt:2:other", "cr/mix.txt:3:same", "cr/mix.txt:4:same"]);
     } finally { done(); }
   });
 }

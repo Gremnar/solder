@@ -953,13 +953,10 @@ const MARK = "\u0001";
 const SWAP_FROMS = ASSIST.swaps.map(([from]) => from);
 
 /**
- * Solder's own lines that say "the user", each as the pattern of a whole line: every text in TEXTS and RESULTS that
- * holds a phrase ASSIST.swaps turns into first person, line by line, with its variable parts (a file, your note) left
- * open. A line counts only whole, with nothing before it but "Error: " (a tool's error) or, for a note in brackets, the
- * place it's about ("src/a.js 12 (…)"): a file's lines come numbered, search hits after their place, so a line of a
- * file that quotes Solder's words is never taken for Solder speaking.
+ * Build whole-line matchers for Solder's own lines that say "the user" in a group of prompt tables.
+ * @param {any[]} groups
  */
-const OWN_LINES = (() => {
+function buildOwnLines(groups) {
   /** @type {string[]} */
   const texts = [];
   const collect = (/** @type {any} */ value) => {
@@ -980,32 +977,87 @@ const OWN_LINES = (() => {
       }
     }
   };
-  for (const group of [TEXTS, RESULTS, RUN, TESTS]) collect(group);
+  for (const group of groups) collect(group);
   const lines = new Set(texts.flatMap((text) => text.split("\n")).filter((line) => SWAP_FROMS.some((from) => line.includes(from))));
   return [...lines].map((line) => {
     const parts = line.split(MARK);
     const lead = line.startsWith("(") ? "(Error: |[^\\t\\n]* \\d+ )?" : "(Error: )?";
     return { parts, pattern: new RegExp(`^${lead}${parts.map(escapeRe).join("([^\\n]*?)")}$`) };
   });
-})();
+}
+
+/**
+ * Solder's own lines that say "the user", each as the pattern of a whole line: every text in TEXTS and RESULTS that
+ * holds a phrase ASSIST.swaps turns into first person, line by line, with its variable parts (a file, your note) left
+ * open. A line counts only whole, with nothing before it but "Error: " (a tool's error) or, for a note in brackets, the
+ * place it's about ("src/a.js 12 (…)"): a file's lines come numbered, search hits after their place, so a line of a
+ * file that quotes Solder's words is never taken for Solder speaking.
+ */
+const OWN_LINES = buildOwnLines([TEXTS, RESULTS]);
+/** Execution-wrapper lines (RUN and TESTS): applied ONLY to Solder-owned execution wrappers, never program stdout. */
+const EXEC_OWN_LINES = buildOwnLines([RUN, TESTS]);
 
 /**
  * A tool message's text as the Assist lane sends it: Solder's own lines in first person ("I declined this."), and
  * everything else exactly as it came (a file's text, search hits, a diff, another program's error, your own words). The
  * whole text used to be rewritten, so a file that quoted one of those phrases reached the model changed, and an edit
- * copying the line missed. @param {string} text
+ * copying the line missed. @param {string} text @param {{execution?: boolean}} [options]
  */
-function assistResult(text) {
+function assistResult(text, options = {}) {
   const s = String(text);
   if (!SWAP_FROMS.some((from) => s.includes(from))) return s;
+  const matchers = options.execution ? [...OWN_LINES, ...EXEC_OWN_LINES] : OWN_LINES;
   return s.split("\n").map((line) => {
     if (!SWAP_FROMS.some((from) => line.includes(from))) return line;
-    for (const own of OWN_LINES) {
+    for (const own of matchers) {
       const m = own.pattern.exec(line);
       if (m) return (m[1] || "") + own.parts.map((part, n) => assistText(part) + (n < own.parts.length - 1 ? m[n + 2] : "")).join("");
     }
     return line;
   }).join("\n");
+}
+
+/**
+ * Render a stored tool message's text for Assist carry-over, converting RUN/TESTS wrappers only on
+ * Solder-owned framing/keep text and never rewriting lines inside captured command or test stdout.
+ * @param {any} t @param {string} text
+ */
+function assistToolResult(t, text) {
+  const name = t.meta?.name;
+  if (name !== "run" && name !== "run_tests") return assistResult(text);
+  const keep = typeof t.meta?.keep === "string" && t.meta.keep ? t.meta.keep : "";
+  let body = String(text);
+  let keepOut = "";
+  if (keep) {
+    if (body === keep) {
+      return assistResult(keep, { execution: true });
+    }
+    if (body.endsWith("\n\n" + keep)) {
+      body = body.slice(0, body.length - keep.length - 2);
+      keepOut = assistResult(keep, { execution: true });
+    }
+  }
+  let bodyOut;
+  if (t.meta?.invocation && !t.meta?.stub) {
+    // Executed command or test run: preserve captured program stdout verbatim.
+    const marker = name === "run" ? /\nCommand output(?: \(excerpt\))?\n/ : /\nUntrusted test output(?: \(excerpt\))?\n/;
+    const hit = marker.exec(body);
+    if (hit) {
+      bodyOut = assistResult(body.slice(0, hit.index), { execution: true }) + body.slice(hit.index);
+    } else if (t.meta?.failed) {
+      // Failed without an output block (e.g. RUN.stopped): only rewrite the Solder summary line.
+      const nl = body.indexOf("\n");
+      bodyOut = nl < 0
+        ? assistResult(body, { execution: true })
+        : assistResult(body.slice(0, nl), { execution: true }) + body.slice(nl);
+    } else {
+      bodyOut = body;
+    }
+  } else {
+    // Non-executed wrapper (declined, steered, unavailable, skipped) or trimmed stub: no program stdout present.
+    bodyOut = assistResult(body, { execution: true });
+  }
+  return keepOut ? (bodyOut ? `${bodyOut}\n\n${keepOut}` : keepOut) : bodyOut;
 }
 
 /** Render a historical `ask_user` call as plain prose so Tool-to-Assist replay never teaches unavailable tool syntax. @param {any} call */
@@ -1098,7 +1150,7 @@ function carryPieces(chat, resultText, current, from = 0) {
           const extra = keepText ? `\n\n${keepText}` : "";
           return note + extra + (closing ? `\n\n${ASSIST.resultClosing}` : "");
         }
-        return resultMessage(label(t), assistResult(text), !!t.meta?.failed, closing);
+        return resultMessage(label(t), assistToolResult(t, text), !!t.meta?.failed, closing);
       };
       const all = (/** @type {string[]} */ texts) => {
         const body = batch.map((t, n) => one(t, texts[n], n === batch.length - 1 && !unread)).join("\n\n");
