@@ -3056,7 +3056,7 @@ class WorkspaceTools {
   }
 
   /**
-   * @param {{target?: string, count?: boolean, ignoreCase?: boolean, signal?: AbortSignal}} [options] what to search in root ("." for all of it, else one file
+   * @param {{target?: string, count?: boolean, ignoreCase?: boolean, signal?: AbortSignal, crlf?: boolean}} [options] what to search in root ("." for all of it, else one file
    * there), and whether to count each file's matching lines (path:count) instead of listing them
    * @returns {Promise<string[]>}
    */
@@ -3064,9 +3064,11 @@ class WorkspaceTools {
     /** @type {boolean} */ regex, /** @type {string | undefined} */ glob, /** @type {AbortSignal} */ signal, caseSensitive = false, options = {}) {
     const target = options.target || ".";
     const one = target !== ".";
+    const useCrlf = options.crlf !== false;
     const caseFlag = caseSensitive ? "--case-sensitive" : options.ignoreCase ? "--ignore-case" : "--smart-case";
     const args = ["--line-number", "--no-heading", "--with-filename", "--color", "never", caseFlag, "--max-columns", "300",
       "--max-columns-preview", "--no-messages"];
+    if (useCrlf) args.push("--crlf");
     // A file asked for by name is searched whatever its size, and as far as the line limit (a long log); in a folder,
     // big files are skipped and each file gives at most MAX_PER_FILE lines (+1 to detect overflow). A count counts all.
     if (!one) args.push("--max-filesize", "5M");
@@ -3110,6 +3112,11 @@ class WorkspaceTools {
         else if (capped) { const cut = out.lastIndexOf("\n"); if (cut > 0) out = out.slice(0, cut); }
         errors += errorText.end();
         if (code === 2 && !out) {
+          // ripgrep forbids explicit \r patterns (e.g. ^same\r?$) under --crlf; retry once without --crlf.
+          if (useCrlf && /literal "\\r" is not allowed/i.test(errors)) {
+            this.searchWithRipgrep(rg, root, query, regex, glob, signal, caseSensitive, { ...options, crlf: false }).then(resolve, reject);
+            return;
+          }
           const lines = errors.trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
           // ripgrep explains a bad pattern on the lines after "regex parse error:"; keep the explanation.
           if (/regex parse error/i.test(errors)) { reject(new ToolError(RESULTS.badRegex + (lines.length > 1 ? ` (${lines[lines.length - 1].replace(/^error:\s*/i, "")})` : ""))); return; }

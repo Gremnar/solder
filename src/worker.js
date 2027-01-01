@@ -76,7 +76,8 @@ async function runRegexSearch(p) {
       const item = batch[b];
       const text = texts[b];
       if (text === null) continue;
-      const all = text.split(/\r\n|\r|\n/);
+      const all = text.length === 0 ? [] : text.split(/\r\n|\r|\n/);
+      if (all.length > 1 && all[all.length - 1] === "") all.pop();
       if (p.countOnly) {
         let matching = 0;
         for (let i = 0; i < all.length; i++) {

@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { ASK, brainToolDefinitions, TESTS, testSystem, RUN, runSystem, RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "9cabce7202b505e7";
+const PINNED = "1e88631cf6adc301";
 const { COORDINATION } = require("../src/prompt.js");
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
@@ -202,6 +202,14 @@ test("the notes read right", () => {
   assert.equal(TEXTS.wrongType("a", "b", "integer"), "a's b must be a whole number; it wasn't run.");
   assert.match(TEXTS.unknownTool("run", ["read_file", "search"]), /no tool called run\. The tools are: read_file, search\./);
   assert.ok(TEXTS.emptyReply.startsWith("\n\n"), "it's appended to a result");
+  // Negative search guidance stays calibrated: acknowledges scope/pattern/filters without overconfident "probably doesn't exist".
+  for (const text of [RESULTS.noMatches("foo", ""), RESULTS.noMatches("foo", "src, *.py"), RESULTS.docsNoMatches("pump"), RESULTS.noFiles("*.x")]) {
+    assert.doesNotMatch(text, /probably doesn't|probably not in them|carry on without it/i, text);
+    assert.doesNotMatch(text, /the user/i, text);
+  }
+  assert.match(RESULTS.noMatches("foo", "src"), /pattern.*case.*scope.*gitignored.*repeating the same search/i);
+  assert.match(RESULTS.docsNoMatches("pump"), /keyword|identifier|exact name/i);
+  assert.match(RESULTS.noFiles("*.x"), /\.gitignore.*files\.exclude/);
 });
 
 // ================================================================ the Assist lane, pinned on its own

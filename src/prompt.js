@@ -543,8 +543,8 @@ whole-word text matches either.`,
 in the docs for ${query}, best first. [Brackets] mark the matching words; read_file the lines shown for the whole passage:`,
   docsLoose: (/** @type {number} */ best, /** @type {number} */ of) => `(Loose matches: the best of these has only ${best} of \
 your ${of} words, so they may be about something else.)`,
-  docsNoMatches: (/** @type {string} */ query) => `Nothing in the docs matches ${query}, so it's probably not in them: carry \
-on without it rather than searching again with other words (unless you have an exact name or number to try).`,
+  docsNoMatches: (/** @type {string} */ query) => `No matching passages in the docs for "${query}". \
+Try a different keyword, exact name, or identifier if it may be phrased differently, rather than repeating the same search.`,
   docsBuilding: (/** @type {number} */ files) => `(The docs index is still being built, ${files.toLocaleString("en-US")} \
 files so far, so these results may be incomplete.)`,
   docsTruncated: `(Some docs folders hold more than 20,000 files; the rest aren't searched.)`,
@@ -575,8 +575,9 @@ and unchanged. Follow it from there.`,
   skillText: (/** @type {string} */ name, /** @type {string} */ when, /** @type {string} */ text) =>
     `Skill: ${name}` + (when ? `\nWhen to use: ${when}` : "") + `\n\n${text}`,
   noMatches: (/** @type {string} */ query, /** @type {string} */ glob) => `No matches for "${query}"${glob ? ` in ${glob}` : ""}. \
-If you were checking whether something already exists, it probably doesn't: carry on without it rather than \
-searching again with other words.`,
+This only covers the current pattern, case (uppercase forces case-sensitive), scope, and searchable text files \
+(excluding gitignored, binary, or oversized files): adjust the pattern, case, path, or glob if it may be elsewhere, \
+rather than repeating the same search.`,
   /** With context_lines: a file's stretch of lines around its matches, headed by where it is. */
   searchAround: (/** @type {string} */ file, /** @type {number} */ from, /** @type {number} */ to) => `${file} (lines ${from}–${to}):`,
   searchAroundCapped: (/** @type {number} */ left) => `(${left} more match${left === 1 ? "" : "es"} not shown: narrow the search, or ask for fewer lines around each.)`,
@@ -587,7 +588,7 @@ searching again with other words.`,
   stopped: "Stopped.",
   walkLimit: "File search limit reached. Narrow the folder or pattern.",
   walkFailed: "Could not read a folder or its search exclusions.",
-  noFiles: (/** @type {string} */ glob) => `No files match ${glob}.`,
+  noFiles: (/** @type {string} */ glob) => `No files match ${glob} (respects .gitignore and files.exclude).`,
   filesCapped: (/** @type {number} */ limit) => `(The first ${limit}; narrow the glob.)`,
   emptyOldText: "old_text is empty; use write_file to replace a whole file.",
   manyMatches: (/** @type {number} */ count, /** @type {string} */ file, /** @type {number[]} */ lines) =>

@@ -7,7 +7,7 @@
  */
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { Engine, pinnedPrefixOf, parseArguments, labelOf } = require("../src/engine.js");
+const { Engine, pinnedPrefixOf, parseArguments, labelOf, trim, outbound, transcriptOf } = require("../src/engine.js");
 const { ASK, RUN, TESTS, TEXTS, systemPrompt, toolDefinitions, testSystem, runSystem, ASSIST } = require("../src/prompt.js");
 
 const args = { command: "npm test" };
@@ -418,4 +418,89 @@ test("Cut-off run calls report TEXTS.cutOff when offered, stay distinct from una
   await malformed.engine.ask(malformed.chat, "Run");
   assert.ok(malformed.steps()[0].content.startsWith(RUN.invalid));
   assert.match(malformed.steps()[0].content, /not valid JSON/);
+});
+
+test("Approval notes on Allow (and Remember) survive execution, failures, truncation, trimming, and compaction across run, run_tests, and generic tools", async () => {
+  const note = "My fruit is lychee.";
+  // 1. run: Allow with note on success (exit 0) and Remember checked — delivered via meta.keep and visible to the model.
+  const runOk = fixture({
+    calls: [[runCall], []],
+    answer: { decision: "allow", remember: true, note },
+    execute: () => RUN.report({ code: 0, issue: "", excerpt: "X".repeat(2500), clipped: false }),
+  });
+  await runOk.engine.ask(runOk.chat, "Check date");
+  const okStep = runOk.steps()[0];
+  assert.equal(runOk.launches[0].remember, true);
+  assert.equal(okStep.meta.failed, false);
+  assert.equal(okStep.meta.keep, TEXTS.userNote(note));
+  assert.equal(okStep.meta.summary, "Command · exit 0 · with your note");
+  assert.ok(okStep.content.endsWith("\n\n" + TEXTS.userNote(note)));
+  // Survives later trim() stubbing and compaction transcript.
+  runOk.chat.messages.push({ role: "user", content: "Next turn" });
+  trim(runOk.chat, 100, { cacheDiscount: "off" });
+  const wire = outbound(runOk.chat, "sys", () => null, { cacheDiscount: "off" });
+  const toolWire = wire.find(m => m.role === "tool");
+  assert.ok(toolWire?.content.includes(TEXTS.userNote(note)), "note survives trim stubbing");
+  const transcript = transcriptOf(runOk.chat, 0, runOk.chat.messages.length, 4000);
+  assert.ok(transcript.includes(TEXTS.userNote(note)), "note survives compaction transcript");
+
+  // 2. run: Allow with note when the approved command exits non-zero (exit 2) — note is STILL delivered!
+  const runFail = fixture({
+    calls: [[runCall], []],
+    answer: { decision: "allow", remember: false, note: "Still check the exit code." },
+    execute: () => RUN.report({ code: 2, issue: "", excerpt: "boom", clipped: false }),
+  });
+  await runFail.engine.ask(runFail.chat, "Run failing command");
+  const failStep = runFail.steps()[0];
+  assert.equal(failStep.meta.failed, true);
+  assert.equal(failStep.meta.keep, TEXTS.userNote("Still check the exit code."));
+  assert.equal(failStep.meta.summary, "Command · exit 2 · with your note");
+  assert.ok(failStep.content.includes("boom") && failStep.content.endsWith("\n\n" + TEXTS.userNote("Still check the exit code.")));
+
+  // 3. run: Remembered subsequent execution (no card shown) does NOT invent or replay an earlier note.
+  const runRem = fixture({ remembered: true, calls: [[runCall], []] });
+  await runRem.engine.ask(runRem.chat, "Run again");
+  assert.equal(runRem.steps()[0].meta.keep, undefined);
+  assert.equal(runRem.steps()[0].meta.summary, "Command · exit 0");
+
+  // 4. run_tests: Allow (success & failure) and Decline with attached note all propagate note cleanly.
+  for (const outcome of [
+    { decision: "allow", remember: true, note: "Check slow suite too.", fail: false },
+    { decision: "allow", remember: false, note: "Expected one failure.", fail: true },
+    { decision: "decline", remember: false, note: "Skip node tests for now.", fail: false },
+  ]) {
+    const tf = fixture({
+      settings: { testRunner: true, runEnabled: false },
+      calls: [[testCall], []],
+      answer: { decision: outcome.decision, remember: outcome.remember, note: outcome.note },
+    });
+    tf.engine.host.prepareTests = () => ({
+      cwd: "fixture", command: "node --test ./unit.test.cjs", allowed: false,
+      execute: async () => outcome.fail
+        ? { summary: "1 failed", output: "1 failed", failed: true }
+        : { summary: "1 passed", output: "1 passed", failed: false },
+    });
+    await tf.engine.ask(tf.chat, "Run tests");
+    const step = tf.steps()[0];
+    assert.equal(step.meta.keep, TEXTS.userNote(outcome.note));
+    assert.ok(step.content.endsWith("\n\n" + TEXTS.userNote(outcome.note)));
+    assert.ok(step.meta.summary.endsWith(" · with your note"));
+  }
+
+  // 5. Generic approval (_runOne): Allow (success & failure) and Decline all preserve note via meta.keep.
+  for (const mode of ["ok", "fail", "decline"]) {
+    const gf = fixture({
+      calls: [[editCall], []],
+      answer: { decision: mode === "decline" ? "decline" : "allow", note: "Keep comments intact." },
+    });
+    gf.engine.host.needsApproval = () => "Protected file.";
+    gf.engine.host.runTool = async () => mode === "fail"
+      ? { output: "Error: disk full", summary: "Edit a.js failed", failed: true }
+      : { output: "Edited a.js", summary: "Edited a.js", failed: false };
+    await gf.engine.ask(gf.chat, "Edit protected file");
+    const step = gf.steps()[0];
+    assert.equal(step.meta.keep, TEXTS.userNote("Keep comments intact."));
+    assert.ok(step.content.endsWith("\n\n" + TEXTS.userNote("Keep comments intact.")));
+    assert.ok(step.meta.summary.endsWith(" · with your note"));
+  }
 });

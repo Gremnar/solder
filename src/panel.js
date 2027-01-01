@@ -252,7 +252,7 @@ function callMetaOf(call) {
  * @returns {{outcome: "ok"|"failed"|"timeout"|"stopped"|"declined"|"unknown"|"skipped", status: string, detached: boolean}}
  */
 function describeRunOutcome(summary, failed, content, invocation) {
-  const raw = String(summary || "").trim();
+  const raw = String(summary || "").trim().replace(/ · with your note$/, "");
   const text = String(content || "");
   const detached = text.includes("detached background process may still be running");
   const repeat = !!invocation?.repeat;
@@ -266,13 +266,13 @@ function describeRunOutcome(summary, failed, content, invocation) {
   } else if (raw === RUN.timeout || /timed out/i.test(raw)) {
     outcome = "timeout";
     status = "Timed out";
-  } else if (raw.startsWith("Not run:") && text === TEXTS.notRunStopped) {
+  } else if (raw.startsWith("Not run:") && text.startsWith(TEXTS.notRunStopped)) {
     outcome = "skipped";
     status = "Not run";
-  } else if (raw === RUN.stopped || raw === "Command stopped" || / · stopped$/i.test(raw) || text === TEXTS.notRunStopped || /stopped by the user/i.test(raw)) {
+  } else if (raw === RUN.stopped || raw === "Command stopped" || / · stopped$/i.test(raw) || text.startsWith(TEXTS.notRunStopped) || /stopped by the user/i.test(raw)) {
     outcome = "stopped";
     status = "Stopped";
-  } else if (raw === "Command result unknown" || text === RUN.unknown) {
+  } else if (raw === "Command result unknown" || text.startsWith(RUN.unknown)) {
     outcome = "unknown";
     status = "Result unknown";
   } else if (raw === RUN.limit || /exceeded 2 MiB/i.test(raw)) {
@@ -290,7 +290,7 @@ function describeRunOutcome(summary, failed, content, invocation) {
   } else if (raw === "Command not run after your message" || text.startsWith(RUN.skippedAfterSteer)) {
     outcome = "skipped";
     status = "Skipped · new message";
-  } else if (text === RUN.skippedAfterDecline) {
+  } else if (text.startsWith(RUN.skippedAfterDecline)) {
     outcome = "skipped";
     status = "Skipped · earlier declined";
   } else if (raw === RUN.problems.folder.summary) {
@@ -328,10 +328,11 @@ function describeRunOutcome(summary, failed, content, invocation) {
 /** Outcomes of unsuccessful tool steps outside the command runner. Use the
  * original summary before a test label is prefixed. @param {string} summary @param {string} text */
 function inactiveStep(summary, text) {
-  if (/^(Not run|Tests not run)\b/.test(summary) || text === TEXTS.notRunStopped ||
-      text === RUN.skippedAfterDecline || text.startsWith(RUN.skippedAfterSteer)) return "skipped";
-  if (/^(Declined|Tests declined)\b/.test(summary)) return "declined";
-  if (/ · stopped$/.test(summary) || summary === TESTS.stopped || summary === "Stopped" || /: Stopped\.$/.test(summary) || text === TEXTS.stoppedRunning) return "stopped";
+  const raw = String(summary || "").trim().replace(/ · with your note$/, "");
+  if (/^(Not run|Tests not run)\b/.test(raw) || text.startsWith(TEXTS.notRunStopped) ||
+      text.startsWith(RUN.skippedAfterDecline) || text.startsWith(RUN.skippedAfterSteer)) return "skipped";
+  if (/^(Declined|Tests declined)\b/.test(raw)) return "declined";
+  if (/ · stopped$/.test(raw) || raw === TESTS.stopped || raw === "Stopped" || /: Stopped\.$/.test(raw) || text.startsWith(TEXTS.stoppedRunning)) return "stopped";
 }
 
 const TRANSCRIPT_WINDOW = 40;
@@ -4774,8 +4775,8 @@ class SolderPanel {
           // Answered only from the card in its own chat, on screen.
           if (message.chatId !== run.id || this.chat?.id !== run.id || !["allow", "decline"].includes(message.decision)) return;
           const remember = message.remember === true;
-          const note = asked.name === "run" && typeof message.note === "string" ? message.note : "";
-          run.engine.decide(message.id, { decision: message.decision, remember, ...(asked.name === "run" ? { note } : {}) });
+          const note = typeof message.note === "string" ? message.note : "";
+          run.engine.decide(message.id, { decision: message.decision, remember, ...(asked.name === "run" || note ? { note } : {}) });
         } else {
           if (!["allow", "decline"].includes(message.decision)) return;
           run.engine.decide(message.id, { decision: message.decision, note: message.note });

@@ -494,8 +494,14 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   const unticked = click({ decide: "allow" }, "[data-decide]", { dataset: { id: "r1", chat: "c1", kind: "run" },
     querySelector: (/** @type {string} */ s) => s.includes("[data-repeat-run]") ? { checked: false } : null });
   assert.equal(unticked.remember, false);
-  // Deliberate declines never trigger the mid-turn "A step failed" flash.
-  for (const summary of ["Command declined", "Run npm test · Command declined", "Tests declined", "Workspace tests · Tests declined"]) {
+  const allowedWithNote = click({ decide: "allow" }, "[data-decide]", {
+    dataset: { id: "r2", chat: "c1", kind: "run" },
+    querySelector: (/** @type {string} */ s) => s.includes("[data-repeat-run]") ? { checked: true }
+      : s.includes("input[type='text']") ? { value: "My fruit is lychee." } : null,
+  });
+  assert.deepEqual({ ...allowedWithNote }, { type: "decide", id: "r2", chatId: "c1", decision: "allow", remember: true, note: "My fruit is lychee." });
+  // Deliberate declines (including with attached note) never trigger the mid-turn "A step failed" flash.
+  for (const summary of ["Command declined", "Run npm test · Command declined", "Run npm test · Command declined · with your note", "Tests declined", "Workspace tests · Tests declined", "Workspace tests · Tests declined · with your note"]) {
     assert.equal(sandbox.window.__solder.isRealStepFailure({ kind: "step", failed: true, pending: false, summary }), false, summary);
   }
   assert.equal(sandbox.window.__solder.isRealStepFailure({ kind: "step", failed: true, pending: false, summary: "Run npm test · Command · exit 1" }), true);

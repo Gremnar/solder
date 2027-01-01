@@ -2102,6 +2102,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const plan = this.host.prepareTests?.(chat, args);
     if (!plan) return stopped();
     let remember = false;
+    let note = "";
     if (!plan.allowed) {
       const id = crypto.randomUUID();
       const asked = Date.now();
@@ -2115,13 +2116,20 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       this.waited = (this.waited || 0) + Date.now() - asked;
       this.emit({ type: "approval-done", chat: chat.id, id, decision: answer.decision });
       if (signal.aborted || answer.decision === "withdrawn") return stopped();
+      note = typeof answer.note === "string" ? answer.note.trim() : "";
       if (answer.decision !== "allow") {
         declineExecution(chat, "testsDeclined");
-        return { failed: true, summary: "Tests declined", output: TESTS.declined };
+        return { failed: true, summary: "Tests declined" + (note ? " · with your note" : ""), output: TESTS.declined,
+          ...(note ? { keep: TEXTS.userNote(note) } : {}) };
       }
       remember = answer.remember === true;
     }
-    if (!current()) return stopped();
+    if (!current()) {
+      const s = stopped();
+      return note && !signal.aborted && !this.steers.length
+        ? { ...s, keep: TEXTS.userNote(note), summary: s.summary + " · with your note" }
+        : s;
+    }
     const began = Date.now();
     this.emit({ type: "running", chat: chat.id, id: callId, label, since: began });
     let result;
@@ -2129,6 +2137,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     catch { result = stopped(); }
     const ms = Date.now() - began;
     if (result.output === TESTS.changed && !current()) result = stopped();
+    if (note) {
+      result = {
+        ...result,
+        keep: [result.keep, TEXTS.userNote(note)].filter(Boolean).join("\n\n"),
+        summary: result.summary + " · with your note",
+      };
+    }
     this.emit({ type: "ran", chat: chat.id, id: callId, name: "run_tests", ms, failed: !!result.failed, chars: result.output.length });
     return { ...result, ms, invocation: { command: plan.command, cwd: plan.cwd, repeat: plan.allowed } };
   }
@@ -2156,6 +2171,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const allowed = plan.allowed === true && repeatable;
     const explanation = normalizeExplanation(typeof plan.explanation === "string" ? plan.explanation : args?.explanation);
     let remember = false;
+    let note = "";
     if (!allowed) {
       const id = crypto.randomUUID();
       const asked = Date.now();
@@ -2170,13 +2186,18 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       this.waited = (this.waited || 0) + Date.now() - asked;
       this.emit({ type: "approval-done", chat: chat.id, id, decision: answer.decision });
       if (signal.aborted || answer.decision === "withdrawn") return stopped();
+      note = typeof answer.note === "string" ? answer.note.trim() : "";
       if (answer.decision !== "allow") {
-        const note = typeof answer.note === "string" ? answer.note.trim() : "";
-        return /** @type {any} */ ({ failed: true, declined: true, summary: "Command declined", output: RUN.declined(note) });
+        return /** @type {any} */ ({ failed: true, declined: true, summary: "Command declined" + (note ? " · with your note" : ""), output: RUN.declined(note) });
       }
       remember = repeatable && answer.remember === true;
     }
-    if (!current()) return stopped();
+    if (!current()) {
+      const s = stopped();
+      return note && !signal.aborted && !this.steers.length
+        ? { ...s, keep: TEXTS.userNote(note), summary: s.summary + " · with your note" }
+        : s;
+    }
     let startedAt = 0;
     /** @type {ToolResult} */
     let result;
@@ -2202,6 +2223,13 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
     const ms = startedAt > 0 ? Math.max(0, Date.now() - startedAt) : undefined;
     if (result.output === RUN.changed && !current()) result = stopped();
     else if (signal.aborted && !result.failed) result = { ...result, failed: true, summary: result.summary + " · stopped" };
+    if (note) {
+      result = {
+        ...result,
+        keep: [result.keep, TEXTS.userNote(note)].filter(Boolean).join("\n\n"),
+        summary: result.summary + " · with your note",
+      };
+    }
     this.emit({ type: "ran", chat: chat.id, id: callId, name: "run", ms: ms ?? 0, failed: !!result.failed, chars: result.output.length });
     return { ...result, ...(ms !== undefined ? { ms } : {}), invocation: { command: plan.command, cwd: plan.cwd, repeat: allowed, kind: "run" } };
   }
@@ -2275,7 +2303,7 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       if (answer.decision === "allow" && this._turnReadOnlyNow(name, chat, args)) { admissionGate?.resolve(false); return { output: TEXTS.readOnlyTurn, summary: "Not run (plan/review): " + label, failed: true }; }
       if (answer.decision !== "allow") {
         admissionGate?.resolve(false);
-        return { output: TEXTS.declined + (note ? "\n\n" + TEXTS.userNote(note) : ""),
+        return { output: TEXTS.declined, ...(note ? { keep: TEXTS.userNote(note) } : {}),
           summary: "Declined: " + label + (note ? " · with your note" : ""), failed: true, declined: true };
       }
     }

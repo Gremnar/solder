@@ -527,3 +527,43 @@ test("a declined command and skipped edits are neutral in a mixed turn", async t
   const fold = panel.items().items.find((/** @type {any} */ i) => i.kind === "fold");
   assert.deepEqual([fold.failed, fold.declined, fold.stopped, fold.notRun], [1, 1, 1, 2]);
 });
+
+test("Approval notes on Allow/Decline keep run outcome classification intact and appear in step output", async t => {
+  const { panel, run, first, a } = await fixture(t);
+  const posted = /** @type {any[]} */ ([]);
+  panel.view = { webview: { postMessage: (/** @type {any} */ m) => posted.push(m) }, visible: true };
+  run.approvals.push({ id: "r-note", name: "run", repeatable: true, command: "Get-Date", cwd: a, args: {} });
+  run.approvals.push({ id: "t-note", name: "run_tests", command: "node --test ./a.test.js", cwd: a, args: {} });
+
+  await panel.onMessage({ type: "decide", id: "r-note", chatId: first.id, decision: "allow", remember: true, note: "My fruit is lychee." });
+  await panel.onMessage({ type: "decide", id: "t-note", chatId: first.id, decision: "allow", remember: false, note: "Run only smoke." });
+  assert.deepEqual(run.decided, [
+    { id: "r-note", decision: "allow", remember: true, note: "My fruit is lychee." },
+    { id: "t-note", decision: "allow", remember: false, note: "Run only smoke." },
+  ]);
+
+  panel.runs.delete(first.id);
+  const cases = [
+    { id: "n-ok", meta: { summary: "Command · exit 0 · with your note", failed: false, invocation: { command: "Get-Date", cwd: a, repeat: false, kind: "run" } }, content: "Command · exit 0\nCommand output\nMon\n\nThe user's note: My fruit is lychee.", wantOutcome: "ok", wantStatus: "Done" },
+    { id: "n-fail", meta: { summary: "Command · exit 1 · with your note", failed: true, invocation: { command: "exit 1", cwd: a, repeat: false, kind: "run" } }, content: "Command · exit 1\nCommand output\nerr\n\nThe user's note: Check why.", wantOutcome: "failed", wantStatus: "Failed · exit 1" },
+    { id: "n-dec", meta: { summary: "Command declined · with your note", failed: true }, content: "Command declined by the user. Reason: My fruit is lychee.", wantOutcome: "declined", wantStatus: "Declined" },
+    { id: "n-unk", meta: { summary: "Command result unknown · with your note", failed: true }, content: RUN.unknown + "\n\nThe user's note: Verify state.", wantOutcome: "unknown", wantStatus: "Result unknown" },
+  ];
+  first.messages = [
+    { role: "user", content: "Run with notes" },
+    { role: "assistant", content: "", tool_calls: cases.map(c => ({ id: c.id, type: "function", function: { name: "run", arguments: JSON.stringify({ command: "Get-Date" }) } })) },
+    ...cases.map(c => ({ role: "tool", tool_call_id: c.id, content: c.content, meta: { name: "run", testStep: "ts-" + c.id, ...c.meta } })),
+  ];
+  const fold = panel.items().items.find((/** @type {any} */ i) => i.kind === "fold");
+  assert.ok(fold);
+  assert.equal(fold.failed, 2);
+  assert.equal(fold.declined, 1);
+  const settled = fold.items.filter((/** @type {any} */ i) => i.kind === "step");
+  for (let i = 0; i < cases.length; i++) {
+    assert.equal(settled[i].runOutcome, cases[i].wantOutcome, cases[i].id);
+    assert.equal(settled[i].runStatus, cases[i].wantStatus, cases[i].id);
+  }
+  panel.sendStepOutput("ts-n-ok");
+  const out = posted.findLast(m => m.type === "stepOutput" && m.id === "ts-n-ok")?.output || "";
+  assert.ok(out.includes("The user's note: My fruit is lychee."), "expanded run output shows attached note");
+});

@@ -137,12 +137,19 @@ const chat = { id: "c1", messages: [{ role: "user", content: "go" }] };
 /** VS Code's own ripgrep, when VS Code is installed where it usually is. */
 function findRipgrep() {
   const homes = [path.join(process.env.LOCALAPPDATA || "", "Programs", "Microsoft VS Code"), path.join(process.env.ProgramFiles || "", "Microsoft VS Code")];
+  const exe = process.platform === "win32" ? "rg.exe" : "rg";
   for (const home of homes) {
     let entries = [];
     try { entries = fs.readdirSync(home); } catch { continue; }
     for (const name of ["", ...entries]) {
-      const rg = path.join(home, name, "resources", "app", "node_modules", "@vscode", "ripgrep", "bin", "rg.exe");
-      if (fs.existsSync(rg)) return rg;
+      for (const rel of [
+        path.join("resources", "app", "node_modules.asar.unpacked", "@vscode", "ripgrep-universal", "bin", `${process.platform}-${process.arch}`, exe),
+        path.join("resources", "app", "node_modules.asar.unpacked", "@vscode", "ripgrep", "bin", exe),
+        path.join("resources", "app", "node_modules", "@vscode", "ripgrep", "bin", exe),
+      ]) {
+        const rg = path.join(home, name, rel);
+        if (fs.existsSync(rg)) return rg;
+      }
     }
   }
   return null;
@@ -276,6 +283,64 @@ for (const [engine, rg] of ENGINES) {
       assert.ok(gone.failed && gone.output.startsWith(RESULTS.error(RESULTS.missing("nope.log"))), gone.output);
       const none = await tools.run("search", { query: "absent", path: "src" }, /** @type {any} */ ({ chat, signal }));
       assert.equal(none.output, RESULTS.noMatches("absent", "src"));
+    } finally { done(); }
+  });
+
+  test(`regex search and symbols fallback match CRLF and LF identically (${engine})`, async () => {
+    const { ws, tools, done } = workspace("searchcrlf");
+    try {
+      /** @type {any} */ (tools)._rg = rg;
+      fs.mkdirSync(path.join(ws, "sub"));
+      const lfBytes = Buffer.from("before\nsame\n\nafter\n", "utf8");
+      const crlfBytes = Buffer.from("before\r\nsame\r\n\r\nafter\r\n", "utf8");
+      const symCrlf = Buffer.from("function run() {\r\n  return crlfMarker\r\n}\r\n", "utf8");
+      fs.writeFileSync(path.join(ws, "sub", "lf.txt"), lfBytes);
+      fs.writeFileSync(path.join(ws, "sub", "crlf.txt"), crlfBytes);
+      fs.writeFileSync(path.join(ws, "sub", "sym.txt"), symCrlf);
+      const signal = AbortSignal.timeout(15_000);
+
+      // 1. Single-file regex ^same$ matches both LF and CRLF with exact line numbers and no trailing \r.
+      const oneLf = await tools.run("search", { query: "^same$", regex: true, path: "sub/lf.txt" }, /** @type {any} */ ({ chat, signal }));
+      const oneCrlf = await tools.run("search", { query: "^same$", regex: true, path: "sub/crlf.txt" }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(oneLf.output, "sub/lf.txt:2:same");
+      assert.equal(oneCrlf.output, "sub/crlf.txt:2:same");
+      assert.equal(oneCrlf.output.includes("\r"), false);
+
+      // 2. Directory search matches both LF and CRLF identically.
+      const dirRes = await tools.run("search", { query: "^same$", regex: true, path: "sub" }, /** @type {any} */ ({ chat, signal }));
+      assert.deepEqual(dirRes.output.split("\n").sort(), ["sub/crlf.txt:2:same", "sub/lf.txt:2:same"]);
+      assert.equal(dirRes.output.includes("\r"), false);
+
+      // 3. Contextual search (context_lines) matches both LF and CRLF cleanly.
+      const ctxRes = await tools.run("search", { query: "^same$", regex: true, path: "sub", context_lines: 1 }, /** @type {any} */ ({ chat, signal }));
+      assert.ok(ctxRes.output.includes("sub/crlf.txt (lines 1–3):\n1\tbefore\n2\tsame\n3\t"), ctxRes.output);
+      assert.ok(ctxRes.output.includes("sub/lf.txt (lines 1–3):\n1\tbefore\n2\tsame\n3\t"), ctxRes.output);
+      assert.equal(ctxRes.output.includes("\r"), false);
+
+      // 4. files_only search matches both LF and CRLF identically.
+      const filesRes = await tools.run("search", { query: "^same$", regex: true, path: "sub", files_only: true }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(filesRes.output, "sub/crlf.txt (1)\nsub/lf.txt (1)");
+
+      // 5. Explicit ^same\r?$ still works on both LF and CRLF (no ripgrep exit-2 rejection).
+      const optCr = await tools.run("search", { query: "^same\\r?$", regex: true, path: "sub" }, /** @type {any} */ ({ chat, signal }));
+      assert.deepEqual(optCr.output.split("\n").sort(), ["sub/crlf.txt:2:same", "sub/lf.txt:2:same"]);
+
+      // 6. ^$ matches the real blank line (line 3) without a phantom EOF line.
+      const blank = await tools.run("search", { query: "^$", regex: true, path: "sub" }, /** @type {any} */ ({ chat, signal }));
+      assert.deepEqual(blank.output.split("\n").sort(), ["sub/crlf.txt:3:", "sub/lf.txt:3:"]);
+
+      // 7. Literal search still matches cleanly on CRLF & LF.
+      const literal = await tools.run("search", { query: "same", path: "sub" }, /** @type {any} */ ({ chat, signal }));
+      assert.deepEqual(literal.output.split("\n").sort(), ["sub/crlf.txt:2:same", "sub/lf.txt:2:same"]);
+
+      // 8. symbols wordMatches fallback matches symbol at CRLF line end with no trailing \r.
+      const symHits = await tools.wordMatches("crlfMarker", signal);
+      assert.deepEqual(symHits, ["sub/sym.txt:2:  return crlfMarker"]);
+      assert.equal(symHits[0].includes("\r"), false);
+
+      // 9. Files on disk keep exact original CRLF/LF bytes untouched.
+      assert.deepEqual(fs.readFileSync(path.join(ws, "sub", "lf.txt")), lfBytes);
+      assert.deepEqual(fs.readFileSync(path.join(ws, "sub", "crlf.txt")), crlfBytes);
     } finally { done(); }
   });
 }

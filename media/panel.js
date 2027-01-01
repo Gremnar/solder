@@ -2880,7 +2880,7 @@
       (a.removed !== undefined ? `<pre class="change" aria-label="The text taken out, then the text put in"><code>${changeLines(a.removed, a.added)}${a.cut ? `\n<span class="grey">… (the start of each: Show diff has all of it)</span>` : ""}</code></pre>` : "") +
       (command === "run"
         ? `<div class="test-command" id="ap-test-${id}"><b>Working folder</b><code dir="ltr">${escape(a.cwd)}</code><b>Command</b><pre class="run-cmd"><code dir="ltr" data-test-command>${escape(a.command)}</code></pre></div>`
-          + repeat + `<input type="text" data-run-note aria-label="Reason for declining (optional)" placeholder="Optional reason if declining (e.g. use pytest -k auth)">`
+          + repeat + `<input type="text" data-run-note aria-label="Note for the model (optional)" placeholder="Optional note for the model (sent on Run or Decline)">`
         : command
           ? `<div class="test-command" id="ap-test-${id}"><b>Working folder</b><code dir="ltr">${escape(a.cwd)}</code><b>Command</b><code dir="ltr" data-test-command>${escape(a.command)}</code></div>` + repeat
           : `<input type="text" aria-label="Note for the model" placeholder="A note for the model (optional)">`) +
@@ -4119,7 +4119,7 @@
   function isRealStepFailure(item) {
     if (!item || item.kind !== "step" || !item.failed || item.pending) return false;
     if (item.runOutcome === "declined" || item.runOutcome === "stopped" || item.runOutcome === "skipped") return false;
-    const summary = String(item.summary || "");
+    const summary = String(item.summary || "").replace(/ · with your note$/, "");
     return !/^(Declined|Not run|Command declined|Tests declined)\b/.test(summary)
       && !/ · (?:stopped|Command declined|Tests declined)$/.test(summary);
   }
