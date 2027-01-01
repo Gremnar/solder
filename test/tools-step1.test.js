@@ -343,6 +343,54 @@ for (const [engine, rg] of ENGINES) {
       assert.deepEqual(fs.readFileSync(path.join(ws, "sub", "crlf.txt")), crlfBytes);
     } finally { done(); }
   });
+
+  test(`required CR regex search matches only CR-terminated lines across all modes (${engine})`, async () => {
+    const { ws, tools, done } = workspace("searchcrreq");
+    try {
+      /** @type {any} */ (tools)._rg = rg;
+      fs.mkdirSync(path.join(ws, "cr"));
+      // 5 CR-terminated "same" lines across 2 CRLF files; unterminated final "same" and LF files must NOT match same\r.
+      fs.writeFileSync(path.join(ws, "cr", "crlf-eol.txt"), Buffer.from("same\r\nother\r\nsame\r\nsame\r\n", "utf8"));
+      fs.writeFileSync(path.join(ws, "cr", "crlf-noeol.txt"), Buffer.from("same\r\nsame\r\nsame", "utf8"));
+      fs.writeFileSync(path.join(ws, "cr", "lf-eol.txt"), Buffer.from("same\nother\nsame\n", "utf8"));
+      fs.writeFileSync(path.join(ws, "cr", "lf-noeol.txt"), Buffer.from("same\nsame", "utf8"));
+      const signal = AbortSignal.timeout(15_000);
+
+      // 1. Directory search for same\r matches all 5 CR-terminated lines only, with clean display (no \r).
+      const dirCr = await tools.run("search", { query: "same\\r", regex: true, path: "cr" }, /** @type {any} */ ({ chat, signal }));
+      assert.deepEqual(dirCr.output.split("\n").sort(), [
+        "cr/crlf-eol.txt:1:same",
+        "cr/crlf-eol.txt:3:same",
+        "cr/crlf-eol.txt:4:same",
+        "cr/crlf-noeol.txt:1:same",
+        "cr/crlf-noeol.txt:2:same",
+      ]);
+      assert.equal(dirCr.output.includes("\r"), false);
+
+      // 2. Single-file search on CRLF vs LF.
+      const oneCrlf = await tools.run("search", { query: "same\\r", regex: true, path: "cr/crlf-noeol.txt" }, /** @type {any} */ ({ chat, signal }));
+      assert.deepEqual(oneCrlf.output.split("\n"), ["cr/crlf-noeol.txt:1:same", "cr/crlf-noeol.txt:2:same"]);
+      const oneLf = await tools.run("search", { query: "same\\r", regex: true, path: "cr/lf-eol.txt" }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(oneLf.output, RESULTS.noMatches("same\\r", "cr/lf-eol.txt"));
+
+      // 3. Contextual search (context_lines: 1).
+      const ctxCr = await tools.run("search", { query: "same\\r", regex: true, path: "cr", context_lines: 1 }, /** @type {any} */ ({ chat, signal }));
+      assert.ok(ctxCr.output.includes("cr/crlf-eol.txt (lines 1–4):\n1\tsame\n2\tother\n3\tsame\n4\tsame"), ctxCr.output);
+      assert.ok(ctxCr.output.includes("cr/crlf-noeol.txt (lines 1–3):\n1\tsame\n2\tsame\n3\tsame"), ctxCr.output);
+      assert.equal(ctxCr.output.includes("cr/lf-"), false);
+      assert.equal(ctxCr.output.includes("\r"), false);
+
+      // 4. files_only search.
+      const filesCr = await tools.run("search", { query: "same\\r", regex: true, path: "cr", files_only: true }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(filesCr.output, "cr/crlf-eol.txt (3)\ncr/crlf-noeol.txt (2)");
+
+      // 5. Hex CR escape (\x0d) matches identically, while negated class (^[^\r\n]+$) still matches both CRLF and LF.
+      const hexCr = await tools.run("search", { query: "same\\x0d", regex: true, path: "cr", files_only: true }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(hexCr.output, "cr/crlf-eol.txt (3)\ncr/crlf-noeol.txt (2)");
+      const negClass = await tools.run("search", { query: "^[^\\r\\n]+$", regex: true, path: "cr", files_only: true }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(negClass.output, "cr/crlf-eol.txt (4)\ncr/crlf-noeol.txt (3)\ncr/lf-eol.txt (3)\ncr/lf-noeol.txt (2)");
+    } finally { done(); }
+  });
 }
 
 test("search with a path is asked about as read_file is: an attached file, the workspace and docs need no asking; a network path is refused", async () => {

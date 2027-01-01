@@ -7,7 +7,7 @@
  * requests are parsed into tool_calls before they're stored, and rendered back as tool blocks when sent.
  * The parser is ported from Alloy's, tuned on months of real replies. No vscode here: tested under node.
  */
-const { ASK, TOOLS, BRAIN_TOOLS_SPEC, TEXTS, RESULTS, ASSIST, assistText } = require("./prompt.js");
+const { ASK, TOOLS, BRAIN_TOOLS_SPEC, TEXTS, RESULTS, RUN, TESTS, ASSIST, assistText } = require("./prompt.js");
 const { ASK_TOOL_NAME, normalizeQuestion, validRecord } = require("./asks.js");
 /** Combined tool catalog recognized by the Assist text protocol parser. */
 const KNOWN_TOOLS = /** @type {Record<string, any>} */ ({ ...TOOLS, ...BRAIN_TOOLS_SPEC });
@@ -962,14 +962,25 @@ const SWAP_FROMS = ASSIST.swaps.map(([from]) => from);
 const OWN_LINES = (() => {
   /** @type {string[]} */
   const texts = [];
-  for (const group of [TEXTS, RESULTS]) {
-    for (const value of Object.values(group)) {
-      if (typeof value === "string") texts.push(value);
-      else if (typeof value === "function") {
-        try { texts.push(String(value(...Array.from({ length: Math.max(1, value.length) }, () => MARK)))); } catch { /* it takes no text there */ }
+  const collect = (/** @type {any} */ value) => {
+    if (typeof value === "string") texts.push(value);
+    else if (typeof value === "function") {
+      try {
+        const zero = value();
+        if (typeof zero === "string") texts.push(zero);
+      } catch { /* requires arguments */ }
+      try {
+        const filled = value(...Array.from({ length: Math.max(1, value.length) }, () => MARK));
+        if (typeof filled === "string") texts.push(filled);
+      } catch { /* it takes no text there */ }
+    } else if (value && typeof value === "object" && !Array.isArray(value)) {
+      for (const [key, child] of Object.entries(value)) {
+        if (key === "tool") continue;
+        collect(child);
       }
     }
-  }
+  };
+  for (const group of [TEXTS, RESULTS, RUN, TESTS]) collect(group);
   const lines = new Set(texts.flatMap((text) => text.split("\n")).filter((line) => SWAP_FROMS.some((from) => line.includes(from))));
   return [...lines].map((line) => {
     const parts = line.split(MARK);

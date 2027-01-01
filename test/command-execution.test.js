@@ -9,6 +9,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { Engine, pinnedPrefixOf, parseArguments, labelOf, trim, outbound, transcriptOf } = require("../src/engine.js");
 const { ASK, RUN, TESTS, TEXTS, systemPrompt, toolDefinitions, testSystem, runSystem, ASSIST } = require("../src/prompt.js");
+const { carryPieces, assistResult } = require("../src/assist.js");
 
 const args = { command: "npm test" };
 const runCall = { name: "run", arguments: JSON.stringify(args), id: "same-id" };
@@ -435,14 +436,58 @@ test("Approval notes on Allow (and Remember) survive execution, failures, trunca
   assert.equal(okStep.meta.keep, TEXTS.userNote(note));
   assert.equal(okStep.meta.summary, "Command · exit 0 · with your note");
   assert.ok(okStep.content.endsWith("\n\n" + TEXTS.userNote(note)));
-  // Survives later trim() stubbing and compaction transcript.
+  // Survives real uncached trim() stubbing (force enough earlier history pressure to actually stub okStep).
+  for (let i = 0; i < 5; i++) {
+    runOk.chat.messages.push(
+      { role: "user", content: `Earlier read ${i}` },
+      { role: "assistant", content: "", tool_calls: [{ id: `r-${i}`, type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: `f${i}.js` }) } }] },
+      { role: "tool", tool_call_id: `r-${i}`, content: "R".repeat(16_000), meta: { name: "read_file", summary: `Read f${i}.js` } },
+      { role: "assistant", content: "Noted." },
+    );
+  }
   runOk.chat.messages.push({ role: "user", content: "Next turn" });
-  trim(runOk.chat, 100, { cacheDiscount: "off" });
+  const didTrim = trim(runOk.chat, 100_000, { cacheDiscount: "off" });
+  assert.equal(didTrim, true, "history pressure must actually trigger uncached trim");
+  assert.equal(okStep.meta.stub, true, "large run result must actually be stubbed before wire check");
   const wire = outbound(runOk.chat, "sys", () => null, { cacheDiscount: "off" });
   const toolWire = wire.find(m => m.role === "tool");
-  assert.ok(toolWire?.content.includes(TEXTS.userNote(note)), "note survives trim stubbing");
+  assert.ok(toolWire?.content.includes("Solder ran this earlier"), "wire message carries the stub");
+  assert.ok(toolWire?.content.endsWith("\n\n" + TEXTS.userNote(note)), "note survives real uncached trim stubbing");
   const transcript = transcriptOf(runOk.chat, 0, runOk.chat.messages.length, 4000);
   assert.ok(transcript.includes(TEXTS.userNote(note)), "note survives compaction transcript");
+
+  // 1b. run Decline with a long (>1500 char) reason is protected via meta.keep under uncached trim pressure,
+  //     never duplicated in content, and Assist carry-over renders RUN/TESTS decline wrappers in first person.
+  const longReason = ("Do not run production migrations. " + "detail ".repeat(230)).trim();
+  const runDecline = fixture({
+    calls: [[runCall], []],
+    answer: { decision: "decline", note: longReason },
+  });
+  await runDecline.engine.ask(runDecline.chat, "Run migration");
+  const decStep = runDecline.steps()[0];
+  assert.equal(decStep.content, RUN.declined(longReason));
+  assert.equal(decStep.meta.keep, RUN.declined(longReason));
+  for (let i = 0; i < 5; i++) {
+    runDecline.chat.messages.push(
+      { role: "user", content: `Follow-up ${i}` },
+      { role: "assistant", content: "", tool_calls: [{ id: `d-${i}`, type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: `d${i}.js` }) } }] },
+      { role: "tool", tool_call_id: `d-${i}`, content: "D".repeat(20_000), meta: { name: "read_file", summary: `Read d${i}.js` } },
+      { role: "assistant", content: "Done." },
+    );
+  }
+  runDecline.chat.messages.push({ role: "user", content: "Current turn" });
+  assert.equal(trim(runDecline.chat, 100_000, { cacheDiscount: "off" }), true);
+  assert.equal(decStep.meta.stub, undefined, "declined run reason is protected by meta.keep and never stubbed");
+  const decWire = outbound(runDecline.chat, "sys", () => null, { cacheDiscount: "off" }).find(m => m.role === "tool");
+  assert.equal(decWire?.content, RUN.declined(longReason));
+  // Assist carry-over converts RUN and TESTS wrappers to first person without altering user note text.
+  assert.equal(assistResult(RUN.declined("use the user profile flag")), "I declined the command. Reason: use the user profile flag");
+  assert.equal(assistResult(RUN.declined()), "I declined the command.");
+  assert.equal(assistResult(TESTS.declined + "\n\n" + TEXTS.userNote("keep the user script")),
+    "I declined. Tests did not run. Do not request further run_tests runs on this task.\n\nMy note: keep the user script");
+  const pieces = carryPieces(runDecline.chat, m => m.content, runDecline.chat.messages.length - 1);
+  assert.ok(pieces.some(p => p.content.includes("I declined the command. Reason: Do not run production migrations.")),
+    "Assist carry-over renders declined run in first person");
 
   // 2. run: Allow with note when the approved command exits non-zero (exit 2) — note is STILL delivered!
   const runFail = fixture({
@@ -502,5 +547,72 @@ test("Approval notes on Allow (and Remember) survive execution, failures, trunca
     assert.equal(step.meta.keep, TEXTS.userNote("Keep comments intact."));
     assert.ok(step.content.endsWith("\n\n" + TEXTS.userNote("Keep comments intact.")));
     assert.ok(step.meta.summary.endsWith(" · with your note"));
+  }
+});
+
+test("Cold compaction via Engine.compactNow preserves short-result notes under heavy pressure and never duplicates large-result notes", async () => {
+  const countOccurrences = (/** @type {string} */ haystack, /** @type {string} */ needle) =>
+    needle ? haystack.split(needle).length - 1 : 0;
+
+  /** @param {{tool: "run" | "run_tests" | "edit_file", decision: "allow" | "decline", note: string, large?: boolean, pressure?: boolean}} spec */
+  const runCompactCheck = async (spec) => {
+    const call = spec.tool === "run" ? runCall : spec.tool === "run_tests" ? testCall : editCall;
+    const f = fixture({
+      settings: { cacheDiscount: "off", compactAt: 100_000, testRunner: true, runEnabled: true },
+      calls: [[call], []],
+      answer: { decision: spec.decision, note: spec.note },
+      execute: () => RUN.report({ code: 0, issue: "", excerpt: spec.large ? "L".repeat(3_000) : "ok", clipped: false }),
+    });
+    if (spec.tool === "edit_file") {
+      f.engine.host.needsApproval = () => "Protected file.";
+      f.engine.host.runTool = async () => ({ output: spec.large ? "E".repeat(3_000) : "Edited a.js", summary: "Edited a.js" });
+    }
+    if (spec.tool === "run_tests") {
+      f.engine.host.prepareTests = () => ({
+        cwd: "fixture", command: "node --test ./unit.test.cjs", allowed: false,
+        execute: async () => ({ summary: "1 passed", output: spec.large ? "T".repeat(3_000) : "1 passed" }),
+      });
+    }
+    await f.engine.ask(f.chat, "Initial request");
+    if (spec.pressure) {
+      // Exceed the 320,000-character cold compaction transcript budget with disposable assistant replies.
+      for (let i = 0; i < 120; i++) {
+        f.chat.messages.push(
+          { role: "user", content: `Q${i}` },
+          { role: "assistant", content: `Answer ${i}: ` + "A".repeat(2_900) },
+        );
+      }
+    }
+    let summaryPayload = "";
+    f.engine.client = {
+      async reply(/** @type {any} */ req) {
+        summaryPayload = req.messages.map((/** @type {any} */ m) => String(m.content || "")).join("\n");
+        return { content: "Summary.", calls: [], finishReason: "stop", usage: { total_tokens: 100 }, credits: null };
+      },
+    };
+    const status = await f.engine.compactNow(f.chat);
+    assert.equal(status, "done");
+    return summaryPayload;
+  };
+
+  // Short results under heavy pressure MUST still carry the approval note exactly once.
+  for (const [tool, decision, token] of /** @type {const} */ ([
+    ["run", "allow", "SHORT_RUN_ALLOW_LYCHEE"],
+    ["run", "decline", "SHORT_RUN_DECLINE_MANGO"],
+    ["run_tests", "allow", "SHORT_TESTS_ALLOW_PEAR"],
+    ["run_tests", "decline", "SHORT_TESTS_DECLINE_PLUM"],
+    ["edit_file", "allow", "SHORT_EDIT_ALLOW_FIG"],
+    ["edit_file", "decline", "SHORT_EDIT_DECLINE_DATE"],
+  ])) {
+    const noPressure = await runCompactCheck({ tool, decision, note: token, large: false, pressure: false });
+    assert.equal(countOccurrences(noPressure, token), 1, `${tool}/${decision} short without pressure appears once`);
+    const pressured = await runCompactCheck({ tool, decision, note: token, large: false, pressure: true });
+    assert.equal(countOccurrences(pressured, token), 1, `${tool}/${decision} short under pressure survives once`);
+  }
+
+  // Large results MUST send the approval note exactly once (never duplicated) with or without pressure.
+  for (const pressure of [false, true]) {
+    const payload = await runCompactCheck({ tool: "run", decision: "allow", note: "LARGE_RUN_UNIQUE_NOTE", large: true, pressure });
+    assert.equal(countOccurrences(payload, "LARGE_RUN_UNIQUE_NOTE"), 1, `large run pressure=${pressure} appears once`);
   }
 });

@@ -20,10 +20,91 @@ const VECTOR_PAGE_ROWS = 4_096;
 /** Line snippet around a match on a line > 300 chars (mirrors tools.js `around`). @param {string} line @param {RegExp} pattern */
 function aroundMatch(line, pattern) {
   const hit = pattern.exec(line);
-  if (!hit) return line.slice(0, 300) + "…";
+  if (!hit) return line.replace(/\r/g, "").slice(0, 300) + "…";
   const from = Math.max(0, hit.index - 100);
   const to = Math.min(line.length, hit.index + hit[0].length + 180);
-  return (from > 0 ? "…" : "") + line.slice(from, to) + (to < line.length ? "…" : "");
+  return ((from > 0 ? "…" : "") + line.slice(from, to) + (to < line.length ? "…" : "")).replace(/\r/g, "");
+}
+
+/**
+ * Whether a JS regex pattern can positively match CR (\r, \x0d, \u000d, \u{d}, \cM, or raw CR)
+ * outside a negated character class (`[^...]`), matching ripgrep's `--crlf` vs explicit-CR retry split.
+ * @param {string} pattern
+ */
+function patternMatchesCr(pattern) {
+  let inClass = false;
+  let negated = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      if (i + 1 >= pattern.length) break;
+      const next = pattern[i + 1];
+      const active = !inClass || !negated;
+      if (next === "r") {
+        if (active) return true;
+        i += 1;
+        continue;
+      }
+      if (next === "x" && /^0d/i.test(pattern.slice(i + 2, i + 4))) {
+        if (active) return true;
+        i += 3;
+        continue;
+      }
+      if (next === "u") {
+        const brace = /^\{0*d\}/i.exec(pattern.slice(i + 2));
+        if (brace) {
+          if (active) return true;
+          i += 1 + brace[0].length;
+          continue;
+        }
+        if (/^000d/i.test(pattern.slice(i + 2, i + 6))) {
+          if (active) return true;
+          i += 5;
+          continue;
+        }
+      }
+      if (next === "c" && (pattern[i + 2] === "M" || pattern[i + 2] === "m")) {
+        if (active) return true;
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (!inClass && ch === "[") {
+      inClass = true;
+      negated = pattern[i + 1] === "^";
+      if (negated) i += 1;
+      continue;
+    }
+    if (inClass && ch === "]") {
+      inClass = false;
+      negated = false;
+      continue;
+    }
+    if (ch === "\r" && (!inClass || !negated)) return true;
+  }
+  return false;
+}
+
+/**
+ * Split text into physical lines, keeping clean display text (no trailing CR) alongside
+ * CR-terminated raw text for explicit-CR regex matching.
+ * @param {string} text
+ * @returns {{clean: string, raw: string}[]}
+ */
+function splitLines(text) {
+  if (text.length === 0) return [];
+  const pieces = text.split(/(\r\n|\r|\n)/);
+  const count = pieces.length > 1 && pieces[pieces.length - 1] === "" ? pieces.length - 1 : pieces.length;
+  /** @type {{clean: string, raw: string}[]} */
+  const out = [];
+  for (let i = 0; i < count; i += 2) {
+    const clean = pieces[i];
+    const eol = pieces[i + 1] || "";
+    out.push({ clean, raw: eol.startsWith("\r") ? clean + "\r" : clean });
+  }
+  return out;
 }
 
 /**
@@ -67,6 +148,7 @@ async function runRegexSearch(p) {
     } catch { return null; }
   };
 
+  const useRaw = patternMatchesCr(p.pattern);
   for (let start = 0; start < p.items.length; start += CONCURRENCY) {
     if (Date.now() > deadline) { timedOut = true; break; }
     const batch = p.items.slice(start, start + CONCURRENCY);
@@ -76,13 +158,12 @@ async function runRegexSearch(p) {
       const item = batch[b];
       const text = texts[b];
       if (text === null) continue;
-      const all = text.length === 0 ? [] : text.split(/\r\n|\r|\n/);
-      if (all.length > 1 && all[all.length - 1] === "") all.pop();
+      const all = splitLines(text);
       if (p.countOnly) {
         let matching = 0;
         for (let i = 0; i < all.length; i++) {
           if ((i & 255) === 0 && Date.now() > deadline) { timedOut = true; break; }
-          if (re.test(all[i])) matching++;
+          if (re.test(useRaw ? all[i].raw : all[i].clean)) matching++;
         }
         if (matching) lines.push(`${item.shown}:${matching}`);
         if (timedOut || lines.length > p.maxFound) break;
@@ -91,11 +172,12 @@ async function runRegexSearch(p) {
       let inFile = 0;
       for (let i = 0; i < all.length; i++) {
         if ((i & 255) === 0 && Date.now() > deadline) { timedOut = true; break; }
-        if (!re.test(all[i])) continue;
+        const candidate = useRaw ? all[i].raw : all[i].clean;
+        if (!re.test(candidate)) continue;
         inFile++;
         if (!p.one && inFile > p.maxPerFile) { busyFiles.push(item.shown); break; }
         if (lines.length <= p.maxLines) {
-          lines.push(`${item.shown}:${i + 1}:${all[i].length > 300 ? aroundMatch(all[i], re) : all[i]}`);
+          lines.push(`${item.shown}:${i + 1}:${all[i].clean.length > 300 ? aroundMatch(candidate, re) : all[i].clean}`);
         } else {
           break;
         }

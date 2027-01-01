@@ -1642,7 +1642,8 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
         batchChars += output.length;
         const hasChanges = Array.isArray(result.changes) && result.changes.length > 0;
         /** @type {Stored} */
-        const message = { role: "tool", tool_call_id: call.id, content: result.keep ? output + "\n\n" + result.keep : output,
+        const content = result.keep ? (output ? output + "\n\n" + result.keep : result.keep) : output;
+        const message = { role: "tool", tool_call_id: call.id, content,
           meta: { name, label, summary: result.summary, failed: !!result.failed,
             ...(name === "run_tests" || name === "run" ? { testStep: crypto.randomUUID(), invocation: result.invocation } : {}),
             ...(groupPlan && result.partial ? { partial: true } : {}),
@@ -2188,7 +2189,14 @@ ${TEXTS.resume}`, meta: { typed: "Carry on", resume: true, auto: true } });
       if (signal.aborted || answer.decision === "withdrawn") return stopped();
       note = typeof answer.note === "string" ? answer.note.trim() : "";
       if (answer.decision !== "allow") {
-        return /** @type {any} */ ({ failed: true, declined: true, summary: "Command declined" + (note ? " · with your note" : ""), output: RUN.declined(note) });
+        const declinedText = RUN.declined(note);
+        return /** @type {any} */ ({
+          failed: true,
+          declined: true,
+          summary: "Command declined" + (note ? " · with your note" : ""),
+          output: note ? "" : declinedText,
+          ...(note ? { keep: declinedText } : {}),
+        });
       }
       remember = repeatable && answer.remember === true;
     }
@@ -4254,10 +4262,19 @@ function transcriptOf(chat, start, end, budget) {
         continue;
       }
       const replaced = !!(message.meta?.superseded || message.meta?.writtenOver || (message.meta?.failed && message.meta?.stub));
-      const whole = !replaced && message.content.length <= 1500;
-      parts.push({ text: `Result: ${replaced ? `(${message.meta.summary})` : short(message.content, 1500)}`, yours: false });
-      // A cut or shortened result may have lost your note or a folder's instructions: they go in on their own (capped so one skill can't push out earlier turns).
-      if (message.meta?.keep && !whole) parts.push({ text: short(message.meta.keep, 4000), yours: true });
+      const keep = typeof message.meta?.keep === "string" && message.meta.keep.trim() ? message.meta.keep : "";
+      // Strip the trailing `meta.keep` suffix before shortening/discarding disposable tool output so
+      // approval notes and folder rules appear exactly once at user-text priority (`yours: true`).
+      let body = String(message.content || "");
+      if (keep) {
+        if (body === keep) body = "";
+        else if (body.endsWith("\n\n" + keep)) body = body.slice(0, body.length - keep.length - 2);
+        else if (body.endsWith(keep)) body = body.slice(0, body.length - keep.length).trimEnd();
+      }
+      if (replaced || body) {
+        parts.push({ text: `Result: ${replaced ? `(${message.meta.summary})` : short(body, 1500)}`, yours: false });
+      }
+      if (keep) parts.push({ text: short(keep, 4000), yours: true });
     }
   }
   let total = parts.reduce((sum, part) => sum + part.text.length + 2, 0);

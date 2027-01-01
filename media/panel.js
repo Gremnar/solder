@@ -2882,7 +2882,8 @@
         ? `<div class="test-command" id="ap-test-${id}"><b>Working folder</b><code dir="ltr">${escape(a.cwd)}</code><b>Command</b><pre class="run-cmd"><code dir="ltr" data-test-command>${escape(a.command)}</code></pre></div>`
           + repeat + `<input type="text" data-run-note aria-label="Note for the model (optional)" placeholder="Optional note for the model (sent on Run or Decline)">`
         : command
-          ? `<div class="test-command" id="ap-test-${id}"><b>Working folder</b><code dir="ltr">${escape(a.cwd)}</code><b>Command</b><code dir="ltr" data-test-command>${escape(a.command)}</code></div>` + repeat
+          ? `<div class="test-command" id="ap-test-${id}"><b>Working folder</b><code dir="ltr">${escape(a.cwd)}</code><b>Command</b><code dir="ltr" data-test-command>${escape(a.command)}</code></div>`
+            + repeat + `<input type="text" data-test-note aria-label="Note for the model (optional)" placeholder="Optional note for the model (sent on Run tests or Decline)">`
           : `<input type="text" aria-label="Note for the model" placeholder="A note for the model (optional)">`) +
       `<div class="buttons"><button class="allow" data-decide="allow" aria-describedby="${described}">${command === "run" ? "Run" : command ? "Run tests" : "Allow"}</button>` +
       `<button data-decide="decline" aria-describedby="ap-what-${id}">Decline</button>` +
@@ -4955,10 +4956,10 @@
       const card = /** @type {HTMLElement} */ (el.closest(".approval"));
       const repeat = /** @type {HTMLInputElement | null} */ (card.querySelector("[data-repeat-test], [data-repeat-run]"));
       const noteInput = /** @type {HTMLInputElement | null} */ (card.querySelector("input[type='text']"));
-      const data = card.dataset.kind === "run"
-        ? { remember: repeat?.checked === true, note: noteInput?.value ?? "" }
-        : repeat ? { remember: repeat.checked === true }
-        : { note: noteInput?.value ?? "" };
+      const note = typeof noteInput?.value === "string" ? noteInput.value.trim() : "";
+      const data = card.dataset.kind === "run" || card.dataset.kind === "tests" || repeat
+        ? { remember: repeat?.checked === true, note }
+        : { note };
       vscode.postMessage({ type: "decide", id: card.dataset.id, chatId: card.dataset.chat || state.chat.id, decision: d.decide, ...data });
     } else if (d.step) {
       if (open.has(d.step)) {

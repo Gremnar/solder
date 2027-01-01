@@ -438,6 +438,7 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
   const box = elements.get("approvals").innerHTML;
   assert.match(box, /data-forget-tests="c1"/);
   assert.match(box, /data-repeat-test>/);
+  assert.match(box, /data-test-note/);
   assert.doesNotMatch(box, /data-repeat-test checked|<test>/);
   assert.match(box, /node &lt;test&gt;/);
   assert.match(box, /one &amp; two/);
@@ -445,14 +446,33 @@ test("model button keeps Assist in a separate non-truncating tag, and urgent app
     const target = /** @type {any} */ (makeEl());
     target.dataset = { [data]: value };
     target.closest = (/** @type {string} */ s) => s.split(",").includes(selector) ? target
-      : s === ".approval" ? { dataset: { id: "t1", chat: "c1" }, querySelector: () => ({ checked: true }) } : null;
+      : s === ".approval" ? { dataset: { id: "t1", chat: "c1", kind: "tests" }, querySelector: (/** @type {string} */ q) => q.includes("repeat") ? { checked: true } : { value: "" } } : null;
     clickDocument({ target });
     assert.equal(posted.at(-1).type, data);
     assert.equal(posted.at(-1).chatId, "c1");
     if (data === "decide") {
       assert.equal(posted.at(-1).id, "t1");
       assert.equal(posted.at(-1).remember, true);
+      assert.equal(posted.at(-1).note, "");
     }
+  }
+  // Drive the rendered run_tests card through the click handler for Run tests (remember on/off) and Decline with trimmed note.
+  for (const tc of [
+    { decision: "allow", remember: true, rawNote: "  check slow cases  ", wantNote: "check slow cases" },
+    { decision: "allow", remember: false, rawNote: "run smoke only", wantNote: "run smoke only" },
+    { decision: "decline", remember: false, rawNote: "  skip until build passes  ", wantNote: "skip until build passes" },
+    { decision: "decline", remember: true, rawNote: "   ", wantNote: "" },
+  ]) {
+    const target = /** @type {any} */ (makeEl());
+    target.dataset = { decide: tc.decision };
+    const card = {
+      dataset: { id: "t1", chat: "c1", kind: "tests" },
+      querySelector: (/** @type {string} */ s) => s.includes("repeat") ? { checked: tc.remember }
+        : s.includes("input[type='text']") ? { value: tc.rawNote } : null,
+    };
+    target.closest = (/** @type {string} */ s) => s.split(",").includes("[data-decide]") ? target : s === ".approval" ? card : null;
+    clickDocument({ target });
+    assert.deepEqual({ ...posted.at(-1) }, { type: "decide", id: "t1", chatId: "c1", decision: tc.decision, remember: tc.remember, note: tc.wantNote });
   }
 
   // A general command card: working folder, optional model explanation (plain text, omitted when absent),

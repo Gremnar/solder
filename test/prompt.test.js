@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { ASK, brainToolDefinitions, TESTS, testSystem, RUN, runSystem, RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "1e88631cf6adc301";
+const PINNED = "81f52a4016745ea7";
 const { COORDINATION } = require("../src/prompt.js");
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
@@ -207,7 +207,7 @@ test("the notes read right", () => {
     assert.doesNotMatch(text, /probably doesn't|probably not in them|carry on without it/i, text);
     assert.doesNotMatch(text, /the user/i, text);
   }
-  assert.match(RESULTS.noMatches("foo", "src"), /pattern.*case.*scope.*gitignored.*repeating the same search/i);
+  assert.match(RESULTS.noMatches("foo", "src"), /pattern.*case.*scope.*folder searches also skip gitignored.*repeating the same search/i);
   assert.match(RESULTS.docsNoMatches("pump"), /keyword|identifier|exact name/i);
   assert.match(RESULTS.noFiles("*.x"), /\.gitignore.*files\.exclude/);
 });
@@ -215,7 +215,7 @@ test("the notes read right", () => {
 // ================================================================ the Assist lane, pinned on its own
 
 /** The Assist lane's fingerprint: a change to its texts moves this one, never the Tool lane's (and the reverse). */
-const ASSIST_PINNED = "9e999a42474b8457";
+const ASSIST_PINNED = "2e559376981e6d78";
 
 function assistEverything() {
   return {
@@ -246,6 +246,8 @@ test("the Assist lane's texts match their own pinned fingerprint", () => {
 test("every shared text, as the Assist lane says it, is in first person: none says \"the user\"", () => {
   const all = everything();
   const texts = [...Object.values(all.texts), ...Object.values(all.results), ...Object.values(all.subagent), ...all.context,
+    RUN.unavailable, RUN.steered, RUN.declined(), RUN.declined("NOTE"), RUN.skippedAfterDecline, RUN.skippedAfterSteer, RUN.stopped, RUN.problems.other.output,
+    TESTS.unavailable, TESTS.steered, TESTS.declined,
     ASK.tool.function.description, ASK.unavailable, ASK.invalid, ASK.pendingSibling, ASK.cancelled, ASK.interrupted,
     ...Object.values(toolDefinitions()).map((/** @type {any} */ d) => d.function.description)];
   const left = texts.map((t) => assistText(String(t))).filter((t) => /the user/i.test(t));

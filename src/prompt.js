@@ -575,8 +575,8 @@ and unchanged. Follow it from there.`,
   skillText: (/** @type {string} */ name, /** @type {string} */ when, /** @type {string} */ text) =>
     `Skill: ${name}` + (when ? `\nWhen to use: ${when}` : "") + `\n\n${text}`,
   noMatches: (/** @type {string} */ query, /** @type {string} */ glob) => `No matches for "${query}"${glob ? ` in ${glob}` : ""}. \
-This only covers the current pattern, case (uppercase forces case-sensitive), scope, and searchable text files \
-(excluding gitignored, binary, or oversized files): adjust the pattern, case, path, or glob if it may be elsewhere, \
+This only covers the current pattern, case (uppercase forces case-sensitive), scope, and searchable text \
+(folder searches also skip gitignored, binary, and oversized files): adjust the pattern, case, path, or glob if it may be elsewhere, \
 rather than repeating the same search.`,
   /** With context_lines: a file's stretch of lines around its matches, headed by where it is. */
   searchAround: (/** @type {string} */ file, /** @type {number} */ from, /** @type {number} */ to) => `${file} (lines ${from}–${to}):`,
@@ -1021,6 +1021,15 @@ request, or give me your answer.)"],
   ["the user can turn on changes with Enable tools at the top of Solder's panel.", "I can turn on changes."],
   ["which asks the user first", "which asks me first"],
   ["Ask the user to save it first.", "Ask me to save it first."],
+  ["Command declined by the user.", "I declined the command."],
+  ["The user declined. Tests did not run.", "I declined. Tests did not run."],
+  ["The command was stopped by the user.", "I stopped the command."],
+  ["an earlier command in this reply was declined by the user,", "I declined an earlier command in this reply,"],
+  ["the user sent a new message", "I sent a new message"],
+  ["the user sent a message", "I sent a message"],
+  ["for the user to run manually.", "for me to run manually."],
+  ["share the command with the user.", "share the command with me."],
+  ["Give the user a targeted test command", "Give me a targeted test command"],
 ];
 
 const ASSIST = {
