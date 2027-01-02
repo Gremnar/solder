@@ -189,6 +189,8 @@ class WorkspaceTools {
     this._pendingProblems = new Map();
     /** Files already said to be unchecked, each once a task ("task|path"). @type {Set<string>} */
     this._notChecked = new Set();
+    /** Closed mixed-EOL files opened only transiently in a background tab for diagnostics (never user-opened). @type {Set<string>} */
+    this._bgClosedMixed = new Set();
     /** Cached git-repo check for the current workspace roots (avoids hitting network shares on every UI redraw). */
     this._gitCache = { key: "", value: false, at: 0 };
     /** Short-TTL verified plain (non-symlink) ancestor directory stats inside workspace roots. @type {Map<string, {at:number, dev:bigint, ino:bigint, birthtimeNs:bigint}>} */
@@ -1199,7 +1201,11 @@ class WorkspaceTools {
     if (scope) {
       try { if (fs.statSync(target.full).isDirectory()) return null; } catch { /* new target */ }
     }
-    if (this.dirty(target.full)) return "This file has unsaved changes in the editor: they'll be saved along with Solder's change.";
+    if (this.dirty(target.full)) {
+      return name === "write_file"
+        ? "This file has unsaved changes in the editor: write_file will replace the whole buffer and save (backed up for Undo)."
+        : "This file has unsaved changes in the editor: they'll be saved along with Solder's change.";
+    }
     return null;
   }
 
@@ -1976,24 +1982,28 @@ class WorkspaceTools {
       if (own) return own;
     }
     const position = positionOf(document, symbols, name, args.line);
-    // Not in the file given: the whole workspace, as with no path (saves a search and a second call).
+    // Not in the file given: keep external/scratch misses scoped to that origin; workspace files still recover across workspace.
     if (!position) {
       // The index named a file the name isn't in (it's behind an edit): text matches, not another lookup.
       if (fromIndex) return this.textMatches(name, signal);
+      if (!file.inside) return this.textFallback(name, find, signal, { file, document });
       const elsewhere = await this.symbols({ name, find }, signal);
       return { ...elsewhere, output: RESULTS.notInFile(name, file.shown) + "\n\n" + elsewhere.output };
     }
     const checkAmbiguous = !fromIndex && !args.line;
     const usedLine = position.line + 1;
     const allMatchLines = checkAmbiguous ? matchingLinesOf(document, name) : [];
+    const allOtherLines = checkAmbiguous ? allMatchLines.filter((l) => l !== usedLine) : [];
     const origin = { file, document };
     if (find === "definition") {
       const found = locations(await deadline(vscode.commands.executeCommand("vscode.executeDefinitionProvider", document.uri, position), LOOKUP_MS, signal));
-      if (!found.length) return this.textFallback(name, find, signal, origin);
+      if (!found.length) {
+        const fb = await this.textFallback(name, find, signal, origin);
+        return allOtherLines.length ? { ...fb, output: fb.output + "\n\n" + RESULTS.otherOccurrences(name, file.shown, usedLine, allOtherLines) } : fb;
+      }
       const defs = await this.definitions(name, found, document, signal);
-      const otherLines = checkAmbiguous ? allMatchLines.filter((l) => l !== usedLine) : [];
-      return otherLines.length
-        ? { ...defs, output: defs.output + "\n\n" + RESULTS.otherOccurrences(name, file.shown, usedLine, otherLines) }
+      return allOtherLines.length
+        ? { ...defs, output: defs.output + "\n\n" + RESULTS.otherOccurrences(name, file.shown, usedLine, allOtherLines) }
         : defs;
     }
     const [rawRefs, rawDefs] = await Promise.all([
@@ -2001,7 +2011,10 @@ class WorkspaceTools {
       deadline(vscode.commands.executeCommand("vscode.executeDefinitionProvider", document.uri, position), LOOKUP_MS, signal).catch(() => []),
     ]);
     const found = locations(rawRefs);
-    if (!found.length) return this.textFallback(name, find, signal, origin);
+    if (!found.length) {
+      const fb = await this.textFallback(name, find, signal, origin);
+      return allOtherLines.length ? { ...fb, output: fb.output + "\n\n" + RESULTS.otherOccurrences(name, file.shown, usedLine, allOtherLines) } : fb;
+    }
     const uses = await this.references(name, found, signal, locations(rawDefs, true), document);
     const notes = [];
     if (checkAmbiguous) {
@@ -2207,16 +2220,19 @@ class WorkspaceTools {
     const mergeOriginLines = (/** @type {string[]} */ baseLines, /** @type {boolean} */ caseSensitive) => {
       if (!origin?.file || !origin?.document) return baseLines;
       const inDoc = wordMatchesInDocument(origin.document, origin.file.shown, name, caseSensitive);
-      if (!inDoc.length) return baseLines;
-      const seen = new Set(baseLines.map((line) => {
+      const originFull = path.resolve(origin.file.full).toLowerCase();
+      const originShown = origin.file.shown.toLowerCase();
+      const baseDir = this.base();
+      // Replace every stale disk entry for the target file with its live document matches before merging siblings.
+      const others = baseLines.filter((line) => {
         const m = /^(.+?):(\d+):/.exec(line);
-        return m ? `${m[1].toLowerCase()}:${m[2]}` : line;
-      }));
-      const extra = inDoc.filter((line) => {
-        const m = /^(.+?):(\d+):/.exec(line);
-        return !seen.has(m ? `${m[1].toLowerCase()}:${m[2]}` : line);
+        if (!m) return true;
+        const p = m[1];
+        if (p.toLowerCase() === originShown) return false;
+        const resolved = path.isAbsolute(p) ? path.resolve(p) : (baseDir ? path.resolve(baseDir, p) : path.resolve(p));
+        return resolved.toLowerCase() !== originFull;
       });
-      return extra.length ? [...inDoc, ...baseLines.filter((line) => !inDoc.includes(line))] : baseLines;
+      return [...inDoc, ...others];
     };
     // External / scratch file: never spray unrelated workspace projects.
     if (origin?.file && !origin.file.inside) {
@@ -2690,8 +2706,10 @@ class WorkspaceTools {
     }
     const singleFile = places.length === 1 && places[0].target !== ".";
     let note = incomplete ? "\n\n" + RESULTS.searchIncomplete(SEARCH_MS / 1000) : "";
+    const isMultilineQuery = (!args.regex && query.includes("\n")) || (!!args.regex && patternIsMultiline(query));
+    const busyUnit = isMultilineQuery ? "matching lines" : "matches";
     const busyNote = busyFiles.length && !filesOnly
-      ? `\n\n(${MAX_PER_FILE}+ matches in: ${busyFiles.slice(0, 10).join(", ")}${busyFiles.length > 10 ? `, … (+${busyFiles.length - 10})` : ""})`
+      ? `\n\n(${MAX_PER_FILE}+ ${busyUnit} in: ${busyFiles.slice(0, 10).join(", ")}${busyFiles.length > 10 ? `, … (+${busyFiles.length - 10})` : ""})`
       : "";
     if (filesOnly) {
       // Each file once, with how many of its lines match: path (N).
@@ -3587,7 +3605,7 @@ class WorkspaceTools {
    */
   async editFile(args, chat, hint, /** @type {any} */ ctx = {}) {
     const file = ctx.resolved || this.resolve(args.path);
-    const { document, text, old, found, diskBefore, mixedClosed, raw, rawText, rawNext, diskMixedEol } = await this.plannedEdit(args, ctx.signal, file);
+    const { document, text, old, found, diskBefore, mixedClosed, isBgClosed, raw, rawText, rawNext, diskMixedEol } = await this.plannedEdit(args, ctx.signal, file);
     const preBackupAnchor = await this._samplePreBackupAnchor(file, true);
     // A folder with rules the model hadn't seen when it wrote this: they come back, and the edit waits for its next call.
     const rules = await this.rulesFirstAsync(file, chat, ctx.signal, ctx);
@@ -3601,17 +3619,16 @@ class WorkspaceTools {
     const saveMeta = { diskMixedEol: Boolean(diskMixedEol) };
     let uncertain;
     if (mixedClosed && raw && rawText !== undefined && rawNext !== undefined) {
-      const legacy = !hasUtfBom(raw) && isWindows1252(raw);
-      if (legacy && (!encodeWindows1252(rawText)?.equals(raw) || !encodeWindows1252(rawNext) || rawNext.includes("\0"))) {
-        throw new ToolError(RESULTS.legacyEncoding);
-      }
-      const nextBytes = encodedLike(raw, rawText, rawNext);
-      change.backup = await this.backup(chat, file, rawText);
+      const nextBytes = encodeExact(raw, rawNext);
+      if (!nextBytes) throw new ToolError(RESULTS.legacyEncoding);
+      change.backup = await this.backupBytes(chat, file, raw);
+      change.rawBackup = true;
       change.mixedEol = true;
       change.bytesAfter = hashBytes(nextBytes);
-      if (legacy) change.windows1252 = true;
+      if (!hasUtfBom(raw) && isWindows1252(raw)) change.windows1252 = true;
       uncertain = await this.commitText(ctx, change, diskBefore, async (markMutating) => {
-        if (this.openTarget(file.full)) throw new ToolError(TEXTS.targetChanged);
+        const live = this.openTarget(file.full);
+        if (live && (!isBgClosed || live.isDirty || shownInEditor(file.full))) throw new ToolError(TEXTS.targetChanged);
         replaceClosedBytes(file.full, raw, nextBytes, markMutating);
         return rawNext;
       }, rawText, file.real, file.leafNative, preBackupAnchor);
@@ -3664,33 +3681,42 @@ class WorkspaceTools {
     this.assertNotBuiltin(file);
     await this.mustBeFile(file);
     const already = this.openTarget(file.full);
-    if (!already) {
+    const bgSet = (this._root || this)._bgClosedMixed;
+    const fileKey = file.full.toLowerCase();
+    const isBgClosed = !!already && !already.isDirty && !shownInEditor(file.full) && !!bgSet?.has(fileKey);
+    if (!already || isBgClosed) {
       let raw;
       try { raw = await readHandleBytesAsync(file.full); }
       catch { throw new ToolError(RESULTS.unverified(file.shown)); }
       const decoded = decodeText(raw);
       if (decoded !== null && hasMixedEol(decoded)) {
-        const { lfText, lfToRaw } = normalizeWithOffsetMap(decoded);
+        const roundTrip = encodeExact(raw, decoded);
+        if (!roundTrip || Buffer.compare(roundTrip, raw) !== 0) {
+          throw new ToolError(RESULTS.unverified(file.shown, "lossy encoding or malformed bytes"));
+        }
+        const { lfText, crlfLfPos } = normalizeWithOffsetMap(decoded);
         const planned = planEdit(file.shown, lfText, args, "\n");
-        const rawNext = applyMixedEolPlan(decoded, lfText, lfToRaw, args, planned);
+        const rawNext = applyMixedEolPlan(decoded, lfText, crlfLfPos, args, planned);
         return {
           file, document: /** @type {vscode.TextDocument | null} */ (null), text: lfText, eol: "\n",
-          diskBefore: hashBytes(raw), mixedClosed: true, raw, rawText: decoded, rawNext, diskMixedEol: false,
+          diskBefore: hashBytes(raw), mixedClosed: true, isBgClosed, raw, rawText: decoded, rawNext, diskMixedEol: false,
           ...planned,
         };
       }
-      const document = await vscode.workspace.openTextDocument(file.uri);
+      if (isBgClosed) bgSet?.delete(fileKey);
+      const document = already ?? await vscode.workspace.openTextDocument(file.uri);
       if (!sameEditorPath(document.uri.fsPath, file.full)) throw new ToolError(TEXTS.targetChanged);
       const diskBefore = await freshen(document, file, signal, raw);
       const text = document.getText();
       const eol = document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
       return {
-        file, document, text, eol, diskBefore, mixedClosed: false,
+        file, document, text, eol, diskBefore, mixedClosed: false, isBgClosed: false,
         raw: /** @type {Buffer | undefined} */ (undefined), rawText: /** @type {string | undefined} */ (undefined),
         rawNext: /** @type {string | undefined} */ (undefined), diskMixedEol: false,
         ...planEdit(file.shown, text, args, eol),
       };
     }
+    bgSet?.delete(fileKey);
     const document = await vscode.workspace.openTextDocument(already.uri);
     if (!sameEditorPath(document.uri.fsPath, file.full)) throw new ToolError(TEXTS.targetChanged);
     const freshMeta = { mixedEol: false };
@@ -3698,7 +3724,7 @@ class WorkspaceTools {
     const text = document.getText();
     const eol = document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
     return {
-      file, document, text, eol, diskBefore, mixedClosed: false,
+      file, document, text, eol, diskBefore, mixedClosed: false, isBgClosed: false,
       raw: /** @type {Buffer | undefined} */ (undefined), rawText: /** @type {string | undefined} */ (undefined),
       rawNext: /** @type {string | undefined} */ (undefined), diskMixedEol: freshMeta.mixedEol || hasMixedEol(text),
       ...planEdit(file.shown, text, args, eol),
@@ -3811,7 +3837,7 @@ class WorkspaceTools {
       return null;
     });
     if (!problems) return { failed: true, change, output: TEXTS.diagnosticsFailed, summary: "Saved without diagnostics: " + file.shown };
-    return { output: RESULTS.written(exists, file.shown, lines) + (hadUnsaved ? RESULTS.savedUnsaved : "") + problems.text + (exists && SIGNED.test(previous) ? "\n" + RESULTS.signatureBroken : ""),
+    return { output: RESULTS.written(exists, file.shown, lines) + (hadUnsaved ? RESULTS.replacedUnsaved : "") + problems.text + (exists && SIGNED.test(previous) ? "\n" + RESULTS.signatureBroken : ""),
       summary: `${exists ? "Wrote" : "Created"} ${file.shown} · ${lines} lines` + problems.summary,
       change };
   }
@@ -3974,34 +4000,39 @@ class WorkspaceTools {
    */
   async checkChanged(entries) {
     let tabs = 0;
+    const bgSet = (this._root || this)._bgClosedMixed;
     const plans = entries.map((entry) => {
-      const doc = vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath.toLowerCase() === entry.file.full.toLowerCase());
-      const language = doc?.languageId ?? "";
-      const reports = this._diagnosed.has(language);
+      const fileKey = entry.file.full.toLowerCase();
+      const doc = vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath.toLowerCase() === fileKey);
       const isCode = CODE_FILE.test(entry.file.full);
+      const language = doc?.languageId || (isCode ? codeLanguageOf(entry.file.full) : "");
+      const reports = this._diagnosed.has(language);
       const isExtOnly = !isCode && NEEDS_EXTENSION.test(entry.file.full);
       const wasOpen = shownInEditor(entry.file.full);
-      // Only open a background tab for built-in VS Code code languages (CODE_FILE) or languages whose
-      // extension has actively reported diagnostics; never stall 2–4 s opening closed .ps1/extension files when silent.
-      const checkable = !!doc && language !== "plaintext" && (reports || isCode);
+      if (wasOpen) bgSet?.delete(fileKey);
+      const wasBgClosed = !wasOpen && !!bgSet?.has(fileKey);
+      // Only open a background tab for built-in VS Code code languages (CODE_FILE — including closed mixed-EOL code files
+      // edited directly on disk) or languages whose extension has actively reported diagnostics; never stall 2–4 s opening
+      // closed .ps1/extension files when silent.
+      const checkable = (!!doc && language !== "plaintext" && (reports || isCode)) || (!doc && isCode);
       const tab = checkable && !wasOpen && tabs < MAX_CHECK_TABS;
       if (tab) tabs++;
       // Files past MAX_CHECK_TABS or silent closed extension-backed files skip waiting (and never falsely claim "No new problems.").
       const overflow = (checkable && !wasOpen && !tab) || (isExtOnly && !wasOpen && !reports);
       const { cold, unknown, edit, short } = this.waits;
-      const tabWait = isCode ? (reports ? cold : unknown) : Math.min(cold, 600);
+      const tabWait = isCode ? (reports ? cold : (!doc ? edit : unknown)) : Math.min(cold, 600);
       const openWait = reports ? (isCode ? edit : Math.min(edit, 600)) : short;
       const ms = overflow ? 0 : tab ? tabWait : openWait;
-      return { ...entry, language, tab, checked: wasOpen, ms };
+      return { ...entry, language, tab, bgClosed: (!doc || wasBgClosed) && isCode, checked: wasOpen, ms };
     });
     // Listening first, then the tabs: problems reported as a tab opens aren't missed.
     const heard = plans.map((plan) => plan.ms > 0 ? this.diagnosticsFor(plan.file, plan.ms, plan.language) : Promise.resolve(false));
-    /** @type {any[]} */
+    /** @type {{file: any, bgClosed: boolean}[]} */
     const opened = [];
     try {
       for (const plan of plans) {
         if (plan.tab && await openInBackground(plan.file)) {
-          opened.push(plan.file);
+          opened.push({ file: plan.file, bgClosed: plan.bgClosed });
           plan.checked = true;
         }
       }
@@ -4009,7 +4040,14 @@ class WorkspaceTools {
       // Read before the tabs close (a closed file's problems may be cleared).
       return plans.map((plan, index) => this.errorsAfter(plan, changed[index]));
     } finally {
-      for (const file of opened) await closeTab(file);
+      const bgSet = (this._root || this)._bgClosedMixed;
+      for (const item of opened) {
+        await closeTab(item.file);
+        if (item.bgClosed && bgSet && !shownInEditor(item.file.full)) {
+          if (bgSet.size > 200) bgSet.clear();
+          bgSet.add(item.file.full.toLowerCase());
+        }
+      }
     }
   }
 
@@ -4053,13 +4091,18 @@ class WorkspaceTools {
 
   /** Keep the file's text from before a change. @returns {Promise<string>} the backup's path */
   async backup(/** @type {any} */ chat, /** @type {any} */ file, /** @type {string} */ text) {
+    return this.backupBytes(chat, file, Buffer.from(text, "utf8"));
+  }
+
+  /** Keep the file's exact raw bytes from before a change (preserves BOM, encoding, and mixed EOLs). @returns {Promise<string>} */
+  async backupBytes(/** @type {any} */ chat, /** @type {any} */ file, /** @type {Buffer} */ data) {
     const folder = path.join(this.backupsRoot(), chat.backupChatId || chat.id);
     this.pruneSoon();
     fs.mkdirSync(folder, { recursive: true });
     // Made only if no file has that name ("wx"): two files of the same name never share one backup.
     for (;;) {
       const target = backupPath(folder, file.full);
-      try { fs.writeFileSync(target, text, { encoding: "utf8", flag: "wx" }); return target; }
+      try { fs.writeFileSync(target, data, { flag: "wx" }); return target; }
       catch (error) { if (/** @type {any} */ (error).code !== "EEXIST") throw error; }
     }
   }
@@ -4253,7 +4296,7 @@ class WorkspaceTools {
     if (change.removed) {
       return fs.existsSync(change.path) ? "exists" : "";
     }
-    if (change.windows1252) {
+    if (change.windows1252 || (change.mixedEol && change.bytesAfter)) {
       try { return hashBytes(fs.readFileSync(change.path)) === change.bytesAfter ? "" : "changed"; }
       catch { return "changed"; }
     }
@@ -4410,6 +4453,24 @@ class WorkspaceTools {
       return;
     }
     if (!fs.existsSync(change.backup)) throw new Error(BACKUP_GONE);
+    if (change.mixedEol) {
+      const open = this.openTarget(change.path);
+      if (open?.isDirty) throw new Error("Save or revert unsaved changes in the editor before restoring this file.");
+      const restored = change.rawBackup
+        ? fs.readFileSync(change.backup)
+        : (fs.existsSync(change.path) ? encodedLike(fs.readFileSync(change.path), null, fs.readFileSync(change.backup, "utf8")) : fs.readFileSync(change.backup));
+      if (fs.existsSync(change.path)) {
+        const current = fs.readFileSync(change.path);
+        if (!force && change.bytesAfter && hashBytes(current) !== change.bytesAfter) throw new ToolError(TEXTS.targetChanged);
+        verify();
+        replaceClosedBytes(change.path, current, restored);
+      } else {
+        await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(change.path)));
+        verify();
+        fs.writeFileSync(change.path, restored, { flag: "wx" });
+      }
+      return;
+    }
     const text = fs.readFileSync(change.backup, "utf8");
     if (change.windows1252) {
       const restored = encodeWindows1252(text);
@@ -4423,14 +4484,6 @@ class WorkspaceTools {
         verify();
         fs.writeFileSync(change.path, restored, { flag: "wx" });
       }
-      return;
-    }
-    if (change.mixedEol && !this.openTarget(change.path) && fs.existsSync(change.path)) {
-      const current = fs.readFileSync(change.path);
-      if (!force && change.bytesAfter && hashBytes(current) !== change.bytesAfter) throw new ToolError(TEXTS.targetChanged);
-      const restored = encodedLike(current, null, text);
-      verify();
-      replaceClosedBytes(change.path, current, restored);
       return;
     }
     if (!fs.existsSync(change.path)) {
@@ -4768,18 +4821,45 @@ function wordMatchesInDocument(document, shown, name, caseSensitive) {
   return out;
 }
 
-/** Whether a regex pattern matches across newlines (contains a real newline or unescaped \n / \x0a / \u000a / \cJ). @param {string} pattern */
+/**
+ * Whether a regex pattern can explicitly match across newlines: contains a real newline or unescaped
+ * \n / \x0a / \u000a / \cJ outside a negated character class (so `[^\n]` and `[^\r\n]` stay single-line).
+ * @param {string} pattern
+ */
 function patternIsMultiline(pattern) {
-  if (pattern.includes("\n")) return true;
-  for (let i = 0; i < pattern.length; i++) {
-    if (pattern[i] !== "\\") continue;
-    const next = pattern[i + 1];
-    if (next === undefined) break;
-    if (next === "n") return true;
-    if (next === "x" && /^0a/i.test(pattern.slice(i + 2, i + 4))) return true;
-    if (next === "u" && /^000a/i.test(pattern.slice(i + 2, i + 6))) return true;
-    if (next === "c" && (pattern[i + 2] === "J" || pattern[i + 2] === "j")) return true;
-    i++;
+  /** @param {number} pos */
+  const readAtom = (pos) => {
+    const ch = pattern[pos];
+    if (ch === "\n") return { next: pos + 1, isLf: true };
+    if (ch !== "\\") return { next: pos + 1, isLf: false };
+    if (pos + 1 >= pattern.length) return { next: pos + 1, isLf: false };
+    const esc = pattern[pos + 1];
+    if (esc === "n") return { next: pos + 2, isLf: true };
+    if (esc === "x" && /^0a/i.test(pattern.slice(pos + 2, pos + 4))) return { next: pos + 4, isLf: true };
+    if (esc === "u" && /^000a/i.test(pattern.slice(pos + 2, pos + 6))) return { next: pos + 6, isLf: true };
+    if (esc === "c" && (pattern[pos + 2] === "J" || pattern[pos + 2] === "j")) return { next: pos + 3, isLf: true };
+    return { next: pos + 2, isLf: false };
+  };
+  for (let i = 0; i < pattern.length;) {
+    if (pattern[i] === "[") {
+      i += 1;
+      const negated = pattern[i] === "^";
+      if (negated) i += 1;
+      let first = true;
+      let classHasLf = false;
+      while (i < pattern.length && (first || pattern[i] !== "]")) {
+        first = false;
+        const atom = readAtom(i);
+        if (atom.isLf) classHasLf = true;
+        i = atom.next;
+      }
+      if (i < pattern.length && pattern[i] === "]") i += 1;
+      if (!negated && classHasLf) return true;
+      continue;
+    }
+    const atom = readAtom(i);
+    if (atom.isLf) return true;
+    i = atom.next;
   }
   return false;
 }
@@ -4793,8 +4873,9 @@ function literalMultilineRegex(query) {
 const MODULE_IMPORT_EXT = /^\.(?:[cm]?[jt]sx?|py|rb|lua|ps1|psm1|s?css|less|json|vue|svelte)$/i;
 
 /**
- * Targeted regex for move_item reference hints: matches the full filename (or path-qualified module stem / folder
- * segment), never spraying bare generic stems like "move" across unrelated identifiers or prose.
+ * Targeted regex for move_item reference hints: matches the full filename with path/filename boundaries
+ * (so `app.ts` ignores `./my-app.ts` and `./app.ts.map`) plus path-qualified module stems (`./app`, `lib/app`),
+ * never spraying bare generic stems like "move" across unrelated identifiers or prose.
  * @param {string} baseName @param {boolean} folder
  */
 function moveMentionRegex(baseName, folder) {
@@ -4807,12 +4888,27 @@ function moveMentionRegex(baseName, folder) {
   const ext = path.extname(baseName);
   const stem = ext ? baseName.slice(0, -ext.length) : baseName;
   if (!ext && baseName.length < 3) return "";
-  const edge = nameChars(baseName);
-  const fullPat = `(?:^|[^${edge}])${escapeRegex(baseName)}(?:$|[^${edge}])`;
+  const escFull = escapeRegex(baseName);
+  const fullPat = `(?:^|[^\\w$.-])${escFull}(?:$|[^\\w$.-]|\\.(?:$|[^\\w$-]))`;
   if (ext && MODULE_IMPORT_EXT.test(ext) && stem.length >= 3) {
     return `(?:${fullPat}|[\\\\/]${escapeRegex(stem)}(?:$|[^\\w$.-]))`;
   }
   return fullPat;
+}
+
+/** VS Code built-in language ID for CODE_FILE extensions (used when checking closed mixed-EOL code files). @param {string} full */
+function codeLanguageOf(full) {
+  const ext = path.extname(full).toLowerCase();
+  if (ext === ".ts" || ext === ".mts" || ext === ".cts") return "typescript";
+  if (ext === ".tsx") return "typescriptreact";
+  if (ext === ".js" || ext === ".mjs" || ext === ".cjs") return "javascript";
+  if (ext === ".jsx") return "javascriptreact";
+  if (ext === ".json") return "json";
+  if (ext === ".jsonc") return "jsonc";
+  if (ext === ".css") return "css";
+  if (ext === ".scss") return "scss";
+  if (ext === ".less") return "less";
+  return "";
 }
 
 /** Normalized file-path key for a URI (case-insensitive on Windows). @param {vscode.Uri} uri */
@@ -5231,26 +5327,58 @@ function hasUtfBom(raw) {
     || (raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf);
 }
 
-/** Normalize mixed-EOL text to LF while keeping an exact index map back to offsets in `rawText`. @param {string} rawText */
-function normalizeWithOffsetMap(rawText) {
-  const parts = [];
-  /** @type {number[]} */
-  const lfToRaw = [];
-  for (let r = 0; r < rawText.length;) {
-    lfToRaw.push(r);
-    if (rawText[r] === "\r" && rawText[r + 1] === "\n") {
-      parts.push("\n");
-      r += 2;
-    } else if (rawText[r] === "\r") {
-      parts.push("\n");
-      r += 1;
-    } else {
-      parts.push(rawText[r]);
-      r += 1;
-    }
+/**
+ * Re-encode `text` using the exact encoding and BOM detected on `raw` without normalizing line endings,
+ * returning null if `text` cannot be represented cleanly (e.g. non-Windows-1252 character or NUL in a Windows-1252 file).
+ * Used with a byte round-trip check (`Buffer.compare(encodeExact(raw, decoded), raw) === 0`) to refuse lossy inputs.
+ * @param {Buffer} raw @param {string} text @returns {Buffer | null}
+ */
+function encodeExact(raw, text) {
+  if (raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe) {
+    return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")]);
   }
-  lfToRaw.push(rawText.length);
-  return { lfText: parts.join(""), lfToRaw };
+  if (raw.length >= 2 && raw[0] === 0xfe && raw[1] === 0xff) {
+    const le = Buffer.from(text, "utf16le");
+    for (let i = 0; i + 1 < le.length; i += 2) { const b = le[i]; le[i] = le[i + 1]; le[i + 1] = b; }
+    return Buffer.concat([Buffer.from([0xfe, 0xff]), le]);
+  }
+  if (raw.length >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf) {
+    return Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text, "utf8")]);
+  }
+  if (isWindows1252(raw)) {
+    if (text.includes("\0")) return null;
+    return encodeWindows1252(text);
+  }
+  return Buffer.from(text, "utf8");
+}
+
+/**
+ * Normalize mixed-EOL text to LF while storing ONLY the compact LF-space offsets of `\r\n` pairs
+ * (avoids per-character array allocations on multi-megabyte mixed-EOL files).
+ * @param {string} rawText
+ */
+function normalizeWithOffsetMap(rawText) {
+  const lfText = rawText.replace(/\r\n?/g, "\n");
+  /** @type {number[]} */
+  const crlfLfPos = [];
+  let removed = 0;
+  for (let r = rawText.indexOf("\r\n"); r >= 0; r = rawText.indexOf("\r\n", r + 2)) {
+    crlfLfPos.push(r - removed);
+    removed++;
+  }
+  return { lfText, crlfLfPos };
+}
+
+/** Map an LF-space character offset back to its exact `rawText` offset in O(log K). @param {number[]} crlfLfPos @param {number} lfPos */
+function lfOffsetToRaw(crlfLfPos, lfPos) {
+  let lo = 0;
+  let hi = crlfLfPos.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (crlfLfPos[mid] < lfPos) lo = mid + 1;
+    else hi = mid;
+  }
+  return lfPos + lo;
 }
 
 /** Dominant line ending in mixed-EOL text (used only for newly inserted multi-line replacements). @param {string} rawText */
@@ -5261,12 +5389,12 @@ function dominantEol(rawText) {
 }
 
 /**
- * Apply a `planEdit` result (computed on LF-normalized text) back onto `rawText` via `lfToRaw`, preserving all
+ * Apply a `planEdit` result (computed on LF-normalized text) back onto `rawText` via `crlfLfPos`, preserving all
  * unrelated line endings byte-for-byte — including between separate matches in `replace_all`.
- * @param {string} rawText @param {string} lfText @param {number[]} lfToRaw @param {any} args
+ * @param {string} rawText @param {string} lfText @param {number[]} crlfLfPos @param {any} args
  * @param {{old: string, found: {start: number, length: number, replaced: string, note: string, places?: number[]}}} planned
  */
-function applyMixedEolPlan(rawText, lfText, lfToRaw, args, planned) {
+function applyMixedEolPlan(rawText, lfText, crlfLfPos, args, planned) {
   const fallbackEol = dominantEol(rawText);
   const adaptEol = (/** @type {string} */ replacement, /** @type {string} */ replacedRaw) => {
     if (!replacement.includes("\n")) return replacement;
@@ -5281,15 +5409,15 @@ function applyMixedEolPlan(rawText, lfText, lfToRaw, args, planned) {
     let out = "";
     let lastRaw = 0;
     for (let pos = lfText.indexOf(old); pos >= 0; pos = lfText.indexOf(old, pos + old.length)) {
-      const rawStart = lfToRaw[pos];
-      const rawEnd = lfToRaw[pos + old.length];
+      const rawStart = lfOffsetToRaw(crlfLfPos, pos);
+      const rawEnd = lfOffsetToRaw(crlfLfPos, pos + old.length);
       out += rawText.slice(lastRaw, rawStart) + adaptEol(rep, rawText.slice(rawStart, rawEnd));
       lastRaw = rawEnd;
     }
     return out + rawText.slice(lastRaw);
   }
-  const rawStart = lfToRaw[planned.found.start];
-  const rawEnd = lfToRaw[planned.found.start + planned.found.length];
+  const rawStart = lfOffsetToRaw(crlfLfPos, planned.found.start);
+  const rawEnd = lfOffsetToRaw(crlfLfPos, planned.found.start + planned.found.length);
   return rawText.slice(0, rawStart) + adaptEol(planned.found.replaced, rawText.slice(rawStart, rawEnd)) + rawText.slice(rawEnd);
 }
 

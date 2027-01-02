@@ -637,6 +637,7 @@ spaces, and new_text's indentation was changed the same way.`,
   /** A changed file that VS Code checked and found zero new errors in: scoped to the checked file so it never implies project-wide validation. */
   noNewProblems: (/** @type {string} */ file = "") => file ? ` No new problems in ${file}.` : " No new problems in the edited file.",
   savedUnsaved: " Existing unsaved editor changes were included in the save.",
+  replacedUnsaved: " Replaced the unsaved editor buffer and saved (the previous unsaved buffer was backed up for Undo).",
   mixedEolNormalized: (/** @type {"CRLF" | "LF"} */ eol) => ` Note: VS Code normalized mixed line endings in this file to ${eol}.`,
   /** A changed file of a kind nothing in VS Code has reported problems in: its silence isn't "no errors". */
   changeNotChecked: (/** @type {string} */ file) => `\n\n(${file} wasn't checked for errors: nothing in VS Code has reported problems in this kind of file.)`,

@@ -409,12 +409,13 @@ test("05: read_file flags dirty buffer; edit_file/write_file note unsaved save a
     assert.equal(doc.isDirty, false);
     assert.equal(fs.readFileSync(filePath, "utf8"), "unsaved editor edit\nLINE TWO\n");
 
-    // Dirty again -> Allow write_file also notes that existing unsaved editor changes were included in the save.
+    // Dirty again -> Allow write_file explains whole-buffer replacement (distinct from edit_file's savedUnsaved).
     doc.text = "another unsaved edit\n";
     doc.isDirty = true;
     const allowedWrite = await runViaEngine("allow", "write_file", { path: "draft.txt", content: "full replacement\n" });
-    assert.match(allowedWrite.askedReason, /unsaved changes/i);
-    assert.ok(allowedWrite.toolContent.includes(RESULTS.savedUnsaved), allowedWrite.toolContent);
+    assert.match(allowedWrite.askedReason, /replace the whole buffer.*Undo/i);
+    assert.ok(allowedWrite.toolContent.includes(RESULTS.replacedUnsaved), allowedWrite.toolContent);
+    assert.ok(!allowedWrite.toolContent.includes(RESULTS.savedUnsaved), allowedWrite.toolContent);
     assert.equal(fs.readFileSync(filePath, "utf8"), "full replacement\n");
   } finally { done(); }
 });
@@ -463,14 +464,14 @@ test("06: closed mixed-EOL edit preserves unrelated line endings, BOM, Undo and 
     // 3b. Conflict check: external modification before commit aborts closed mixed-EOL edit cleanly without clobbering.
     const conflictPath = path.join(ws, "conflict.txt");
     fs.writeFileSync(conflictPath, "one\r\ntwo\nfour", "utf8");
-    const origBackup = tools.backup.bind(tools);
-    tools.backup = async (/** @type {any} */ ch, /** @type {any} */ f, /** @type {string} */ t) => {
-      const b = await origBackup(ch, f, t);
+    const origBackup = tools.backupBytes.bind(tools);
+    tools.backupBytes = async (/** @type {any} */ ch, /** @type {any} */ f, /** @type {Buffer} */ d) => {
+      const b = await origBackup(ch, f, d);
       fs.writeFileSync(conflictPath, "external\r\nchange\n", "utf8");
       return b;
     };
     const conflictRes = await tools.run("edit_file", { path: "conflict.txt", old_text: "four", new_text: "FOUR" }, /** @type {any} */ ({ chat, signal: AbortSignal.timeout(10_000) }));
-    tools.backup = origBackup;
+    tools.backupBytes = origBackup;
     assert.equal(conflictRes.failed, true);
     assert.equal(fs.readFileSync(conflictPath, "utf8"), "external\r\nchange\n", "concurrent external edit is preserved");
 
@@ -481,6 +482,75 @@ test("06: closed mixed-EOL edit preserves unrelated line endings, BOM, Undo and 
     const openEdit = await tools.editFile({ path: "open-mixed.txt", old_text: "four", new_text: "FOUR" }, chat);
     assert.ok(openEdit.output.includes(RESULTS.mixedEolNormalized("CRLF")), openEdit.output);
     assert.equal(fs.readFileSync(openMixedPath, "utf8"), "one\r\ntwo\r\nthree\r\nFOUR");
+  } finally { done(); }
+});
+
+test("P1-1, P1-2, P2-3 & P3-11: Review->Undo mixed-EOL fidelity, EOL-only undoStatus, lossy round-trip refusal, and closed mixed .ts diagnostics", async () => {
+  const { ws, tools, done } = workspace("mixed-review-fidelity");
+  try {
+    // P1-1 & P2-3: Closed mixed.ts gets background TypeScript diagnostics on Edit #1 and Edit #2 while keeping // second\n intact,
+    // AND Review -> Undo (with clean target tab open) restores exact original mixed-EOL bytes!
+    const tsPath = path.join(ws, "mixed.ts");
+    const tsOrig = 'export const a: number = 1;\r\n// second\n// third\r\n// fourth';
+    fs.writeFileSync(tsPath, tsOrig, "utf8");
+    hooks.onTab = (full) => {
+      if (full === tsPath) {
+        const disk = fs.readFileSync(full, "utf8");
+        report(full, disk.includes('"type error"') ? ["Type 'string' is not assignable to type 'number'."] : []);
+      }
+    };
+    const edit1 = await tools.editFile({ path: "mixed.ts", old_text: "= 1", new_text: '= "type error"' }, chat);
+    assert.match(edit1.output, /Type 'string' is not assignable to type 'number'/, "P2-3: closed mixed-EOL .ts reports TS error");
+    assert.equal(fs.readFileSync(tsPath, "utf8"), 'export const a: number = "type error";\r\n// second\n// third\r\n// fourth');
+    assert.equal(edit1.change.rawBackup, true);
+    assert.ok(fs.readFileSync(edit1.change.backup).equals(Buffer.from(tsOrig, "utf8")), "P1-2: backup stores exact raw bytes");
+
+    // Simulate lingering clean doc left behind after background diagnostic tab closed, then Edit #2 still stays byte-safe!
+    openDoc(tsPath, { eol: 2 }); // lingering clean doc in textDocuments, NOT in tabs
+    const edit2 = await tools.editFile({ path: "mixed.ts", old_text: '= "type error"', new_text: "= 2" }, chat);
+    assert.ok(edit2.output.endsWith(" No new problems in mixed.ts."), edit2.output);
+    assert.equal(fs.readFileSync(tsPath, "utf8"), "export const a: number = 2;\r\n// second\n// third\r\n// fourth", "P2-3: subsequent edit stays byte-safe");
+
+    // Simulate Review opening a clean tab on mixed.ts, then Undo restores exact bytes (// second\n stays LF!).
+    tabs.push({ input: { uri: uriOf(tsPath) }, isDirty: false });
+    assert.equal(tools.undoStatus(edit2.change), "", "clean reviewed tab reports empty undoStatus");
+    await tools.undo(edit2.change);
+    assert.equal(fs.readFileSync(tsPath, "utf8"), 'export const a: number = "type error";\r\n// second\n// third\r\n// fourth', "P1-1: Review -> Undo preserves mixed EOLs byte-for-byte");
+
+    // EOL-only external write is detected consistently by BOTH undoStatus and undo.
+    fs.writeFileSync(tsPath, 'export const a: number = "type error";\r\n// second\r\n// third\r\n// fourth', "utf8");
+    assert.equal(tools.undoStatus(edit1.change), "changed", "P1-1: EOL-only external edit detected by undoStatus");
+    await assert.rejects(() => tools.undo(edit1.change), /has changed since that step/);
+
+    // Silent closed .ps1 still opens 0 background tabs (preserves VPN/SMB speedup).
+    const psPath = path.join(ws, "silent.ps1");
+    fs.writeFileSync(psPath, "Write-Host 1\r\n# two\nWrite-Host 3\r\n", "utf8");
+    let psTabs = 0;
+    hooks.onTab = (full) => { if (full === psPath) psTabs++; };
+    await tools.editFile({ path: "silent.ps1", old_text: "Write-Host 3", new_text: "Write-Host 4" }, chat);
+    assert.equal(psTabs, 0, "silent closed .ps1 never opens a background diagnostic tab");
+
+    // P1-2: Lossy decode inputs (double UTF-8 BOM, UTF-8 BOM + invalid UTF-8 byte 0xE9, truncated odd-length UTF-16LE) are refused with disk untouched.
+    const lossyCases = [
+      ["double-bom.txt", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf]), Buffer.from("one\r\ntwo\nthree\r\nfour", "utf8")])],
+      ["bom-bad-utf8.txt", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf, 0x63, 0x61, 0x66, 0xe9, 0x0a]), Buffer.from("one\r\ntwo\nthree\r\nfour", "utf8")])],
+      ["odd-utf16.txt", Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("one\r\ntwo\nthree\r\nfour", "utf16le"), Buffer.from([0x41])])],
+    ];
+    for (const [name, bytes] of lossyCases) {
+      const full = path.join(ws, /** @type {string} */ (name));
+      fs.writeFileSync(full, /** @type {Buffer} */ (bytes));
+      const res = await tools.run("edit_file", { path: name, old_text: "four", new_text: "FOUR" }, /** @type {any} */ ({ chat, signal: AbortSignal.timeout(10_000) }));
+      assert.equal(res.failed, true, `P1-2 (${name}) must refuse lossy round-trip`);
+      assert.ok(fs.readFileSync(full).equals(/** @type {Buffer} */ (bytes)), `P1-2 (${name}) leaves disk bytes untouched`);
+    }
+
+    // P3-11: Large mixed-EOL edit via compact crlfLfPos map preserves exact bytes cleanly.
+    const bigPath = path.join(ws, "big-mixed.txt");
+    const bigOrig = "line\r\n".repeat(20_000) + "bare\n" + "line\r\n".repeat(20_000) + "tail_end";
+    fs.writeFileSync(bigPath, bigOrig, "utf8");
+    await tools.editFile({ path: "big-mixed.txt", old_text: "tail_end", new_text: "TAIL_END" }, chat);
+    const bigAfter = fs.readFileSync(bigPath, "utf8");
+    assert.equal(bigAfter, "line\r\n".repeat(20_000) + "bare\n" + "line\r\n".repeat(20_000) + "TAIL_END");
   } finally { done(); }
 });
 
@@ -547,6 +617,39 @@ test("08 & 09: ambiguous symbols(file, name) discloses other occurrences; extern
     const doc = await vscodeStub.workspace.openTextDocument(uriOf(clientPath));
     const none = await tools.textFallback("nonexistentSymbol", "definition", signal, { file: tools.resolve(clientPath), document: doc });
     assert.match(none.output, /no whole-word text matches were found in .*client\.ts\. Use search to check other files\./);
+
+    // P2-4: External/scratch name miss (no position in file) stays scoped to external file, never searching workspace!
+    const { ws, scratch, tools: tools2, done: done2 } = workspace("ext-miss-dirty-scratch");
+    try {
+      /** @type {any} */ (tools2)._rg = null;
+      fs.writeFileSync(path.join(ws, "x.txt"), "export const uniqueworkspaceword = 1;\n");
+      const badExt = path.join(outside, "bad.txt");
+      fs.writeFileSync(badExt, "only word here\n");
+      tools2.attached.add(path.resolve(badExt).toLowerCase());
+      const extMiss = await tools2.symbols({ path: badExt, name: "uniqueworkspaceword", find: "references" }, signal);
+      assert.ok(!extMiss.output.includes("x.txt"), `P2-4: external miss must not search workspace: ${extMiss.output}`);
+      assert.match(extMiss.output, /no whole-word text matches were found in .*bad\.txt/);
+
+      // P2-5: Dirty target buffer in scratch supersedes stale disk lines before merging sibling matches.
+      const targetScratch = path.join(scratch, "target.txt");
+      const siblingScratch = path.join(scratch, "sibling.txt");
+      fs.writeFileSync(targetScratch, "token disk stale\ntoken removed\n");
+      fs.writeFileSync(siblingScratch, "token sibling hit\n");
+      openDoc(targetScratch, { text: "token live draft\nremoved\n", isDirty: true });
+      const scratchDirty = await tools2.symbols({ path: targetScratch, name: "token", find: "references" }, signal);
+      assert.ok(scratchDirty.output.includes("token live draft"), `P2-5: must include live dirty line: ${scratchDirty.output}`);
+      assert.ok(scratchDirty.output.includes("token sibling hit"), `P2-5: keeps sibling match: ${scratchDirty.output}`);
+      assert.ok(!scratchDirty.output.includes("token disk stale"), `P2-5: must exclude stale disk line 1: ${scratchDirty.output}`);
+      assert.ok(!scratchDirty.output.includes("token removed"), `P2-5: must exclude stale disk line 2: ${scratchDirty.output}`);
+
+      // P3-10: Omitted-line lookup with multiple matching lines and no semantic hit still notes checked line + pass line guidance.
+      const multiComment = path.join(outside, "markers.ts");
+      fs.writeFileSync(multiComment, "// marker one\nconst s = 'marker';\n// marker three\n");
+      tools2.attached.add(path.resolve(multiComment).toLowerCase());
+      const noHitMulti = await tools2.symbols({ path: multiComment, name: "marker" }, signal);
+      assert.match(noHitMulti.output, /Looked up marker at .*markers\.ts:1\./);
+      assert.match(noHitMulti.output, /also appears on lines 2, 3; pass line to target another occurrence/);
+    } finally { done2(); }
   } finally { done(); }
 });
 
@@ -592,6 +695,48 @@ for (const [label, rgPath] of ENGINES) {
       // 5. Mandatory CR multiline regex matches ONLY CRLF.
       const crOnly = await tools.run("search", { query: "alpha\\r\\ncafé", regex: true, path: "sub", files_only: true }, /** @type {any} */ ({ chat, signal }));
       assert.equal(crOnly.output, "sub/crlf.txt (2)");
+
+      // 6. P2-7: Raw multiline regex parity: alpha\ncafé matches LF only; alpha[\r\n]{2}café matches CRLF only.
+      const lfOnlyRx = await tools.run("search", { query: "alpha\\ncafé", regex: true, path: "sub", files_only: true }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(lfOnlyRx.output, "sub/lf.txt (2)", `P2-7 (${label}): alpha\\ncafé regex matches LF only`);
+      const crlfClassRx = await tools.run("search", { query: "alpha[\\r\\n]{2}café", regex: true, path: "sub", files_only: true }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(crlfClassRx.output, "sub/crlf.txt (2)", `P2-7 (${label}): alpha[\\r\\n]{2}café matches CRLF only`);
+
+      // 7. P2-6: Negated newline classes (a[^\n], a[^\r\n]) stay single-line and count matching lines (2, not 6/61).
+      fs.writeFileSync(path.join(ws, "sub", "neg.txt"), "aa aa aa\r\naa aa aa\n");
+      fs.writeFileSync(path.join(ws, "sub", "neg60.txt"), "aa ".repeat(60) + "\r\naa\n");
+      for (const q of ["a[^\\n]", "a[^\\r\\n]"]) {
+        const neg2 = await tools.run("search", { query: q, regex: true, path: "sub/neg.txt", files_only: true }, /** @type {any} */ ({ chat, signal }));
+        assert.equal(neg2.output, "sub/neg.txt (2)", `P2-6 (${label}) ${q}`);
+        const neg60 = await tools.run("search", { query: q, regex: true, path: "sub/neg60.txt", files_only: true }, /** @type {any} */ ({ chat, signal }));
+        assert.equal(neg60.output, "sub/neg60.txt (2)", `P2-6 (${label}) 60-on-line1 ${q}`);
+      }
+
+      // 8. P2-7: Directory-mode 30 repeats of 2-line literal (60 lines) caps consistently at 50 lines with accurate "matching lines" note in both engines.
+      fs.mkdirSync(path.join(ws, "rep"));
+      fs.writeFileSync(path.join(ws, "rep", "many.txt"), "alpha\ncafé\n".repeat(30));
+      const repDir = await tools.run("search", { query: "alpha\ncafé", regex: false, path: "rep" }, /** @type {any} */ ({ chat, signal }));
+      const repLines = repDir.output.split("\n").filter((l) => l.startsWith("rep/many.txt:"));
+      assert.equal(repLines.length, 50, `P2-7 (${label}): directory multiline caps at 50 emitted lines`);
+      assert.match(repDir.output, /\(50\+ matching lines in: rep\/many\.txt\)/, `P2-7 (${label}): accurate matching-lines unit`);
+      assert.ok(!repDir.output.includes("50+ matches in:"), `P2-7 (${label}): never emits misleading '50+ matches' for 30 two-line hits`);
+
+      // 9. P3-8: Filename rename boundaries exclude ./my-app.ts and ./app.ts.map while matching ./app, ./lib/app, and ./app.ts.
+      fs.mkdirSync(path.join(ws, "ren"));
+      fs.writeFileSync(path.join(ws, "ren", "app.ts"), "export const a = 1;\n");
+      fs.writeFileSync(path.join(ws, "ren", "imports.ts"), [
+        "import './app';",
+        "import './lib/app';",
+        "import './app.ts';",
+        "import './my-app.ts';",
+        "//# sourceMappingURL=./app.ts.map",
+      ].join("\n") + "\n");
+      const renMove = await tools.moveItem({ from: "ren/app.ts", to: "ren/renamed.ts" }, chat);
+      assert.ok(renMove.output.includes("imports.ts:1:"), `P3-8 (${label}): matches ./app`);
+      assert.ok(renMove.output.includes("imports.ts:2:"), `P3-8 (${label}): matches ./lib/app`);
+      assert.ok(renMove.output.includes("imports.ts:3:"), `P3-8 (${label}): matches ./app.ts`);
+      assert.ok(!renMove.output.includes("my-app.ts"), `P3-8 (${label}): excludes ./my-app.ts`);
+      assert.ok(!renMove.output.includes("app.ts.map"), `P3-8 (${label}): excludes ./app.ts.map`);
     } finally { done(); }
   });
 }

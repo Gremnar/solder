@@ -83,63 +83,42 @@ function patternMatchesCr(pattern) {
 }
 
 /**
- * Whether a regex pattern requires at least one literal CR (not optional `?`, `*`, or `{0,...}`).
- * Used in multiline JS search so `alpha\r?\ncafé` matches both LF and CRLF on normalized text while
- * mandatory `alpha\r\ncafé` matches only CRLF on raw text.
+ * Rewrite unescaped `$` end-of-line anchors outside character classes to `(?=\r?$)` so JS multiline regexes
+ * match ripgrep `-U --crlf` end-of-line anchor semantics on raw CRLF/LF text without normalizing bytes.
  * @param {string} pattern
  */
-function patternRequiresCr(pattern) {
-  /** @param {number} pos */
-  const readAtom = (pos) => {
-    const ch = pattern[pos];
-    if (ch === "\r") return { next: pos + 1, isCr: true };
-    if (ch !== "\\") return { next: pos + 1, isCr: false };
-    if (pos + 1 >= pattern.length) return { next: pos + 1, isCr: false };
-    const esc = pattern[pos + 1];
-    if (esc === "r") return { next: pos + 2, isCr: true };
-    if (esc === "x" && /^0d/i.test(pattern.slice(pos + 2, pos + 4))) return { next: pos + 4, isCr: true };
-    if (esc === "u" && /^000d/i.test(pattern.slice(pos + 2, pos + 6))) return { next: pos + 6, isCr: true };
-    if (esc === "c" && (pattern[pos + 2] === "M" || pattern[pos + 2] === "m")) return { next: pos + 3, isCr: true };
-    return { next: pos + 2, isCr: false };
-  };
-  /** @param {number} pos */
-  const isOptionalQuantifier = (pos) => {
-    const q = pattern[pos];
-    if (q === "?" || q === "*") return true;
-    if (q === "{") return /^\{0(?:,\d*)?\}/.test(pattern.slice(pos));
-    return false;
-  };
-  for (let i = 0; i < pattern.length;) {
+function crlfEndAnchors(pattern) {
+  let out = "";
+  let inClass = false;
+  let classStart = false;
+  for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
-    if (ch === "[") {
-      i += 1;
-      const negated = pattern[i] === "^";
-      if (negated) i += 1;
-      let classHasCr = false;
-      let classHasNonCr = false;
-      while (i < pattern.length && pattern[i] !== "]") {
-        const first = readAtom(i);
-        i = first.next;
-        if (pattern[i] === "-" && i + 1 < pattern.length && pattern[i + 1] !== "]") {
-          const end = readAtom(i + 1);
-          i = end.next;
-          if (first.isCr && end.isCr) classHasCr = true;
-          else classHasNonCr = true;
-        } else if (first.isCr) {
-          classHasCr = true;
-        } else {
-          classHasNonCr = true;
-        }
-      }
-      if (i < pattern.length && pattern[i] === "]") i += 1;
-      if (!negated && classHasCr && !classHasNonCr && !isOptionalQuantifier(i)) return true;
+    if (ch === "\\" && i + 1 < pattern.length) {
+      out += ch + pattern[i + 1];
+      i++;
+      classStart = false;
       continue;
     }
-    const atom = readAtom(i);
-    if (atom.isCr && !isOptionalQuantifier(atom.next)) return true;
-    i = atom.next;
+    if (inClass) {
+      if (ch === "]" && !classStart) inClass = false;
+      classStart = false;
+      out += ch;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      out += ch;
+      if (pattern[i + 1] === "^") { out += "^"; i++; }
+      classStart = true;
+      continue;
+    }
+    if (ch === "$") {
+      out += "(?=\\r?$)";
+      continue;
+    }
+    out += ch;
   }
-  return false;
+  return out;
 }
 
 /**
@@ -187,11 +166,12 @@ function splitLines(text) {
 async function runRegexSearch(p) {
   const multiline = !!p.multiline;
   const baseFlags = multiline ? (p.flags.includes("m") ? p.flags : p.flags + "m").replace(/g/g, "") : p.flags;
+  const multilinePattern = multiline ? crlfEndAnchors(p.pattern) : p.pattern;
   let re;
   let globalRe = null;
   try {
     re = new RegExp(p.pattern, baseFlags);
-    if (multiline) globalRe = new RegExp(p.pattern, baseFlags + "g");
+    if (multiline) globalRe = new RegExp(multilinePattern, baseFlags + "g");
   } catch {
     return { badRegex: true, lines: [], busyFiles: [], timedOut: false };
   }
@@ -222,7 +202,7 @@ async function runRegexSearch(p) {
     } catch { return null; }
   };
 
-  const useRaw = multiline ? patternRequiresCr(p.pattern) : patternMatchesCr(p.pattern);
+  const useRaw = !multiline && patternMatchesCr(p.pattern);
   for (let start = 0; start < p.items.length; start += CONCURRENCY) {
     if (Date.now() > deadline) { timedOut = true; break; }
     const batch = p.items.slice(start, start + CONCURRENCY);
@@ -235,7 +215,8 @@ async function runRegexSearch(p) {
       const all = splitLines(text);
       if (multiline && globalRe) {
         if (!all.length) continue;
-        const buf = useRaw ? text : text.replace(/\r\n/g, "\n");
+        // Match raw file bytes (exact parity with ripgrep `-U --crlf`; literal multiline queries already use `\r?\n`).
+        const buf = text;
         const lineStarts = [0];
         for (let pos = 0; pos < buf.length; pos++) {
           const ch = buf.charCodeAt(pos);
@@ -264,7 +245,8 @@ async function runRegexSearch(p) {
           if (timedOut || lines.length > p.maxFound) break;
           continue;
         }
-        let inFile = 0;
+        let linesInFile = 0;
+        let hitFileCap = false;
         /** @type {Set<number>} */
         const emitted = new Set();
         /** @type {RegExpExecArray | null} */
@@ -273,20 +255,20 @@ async function runRegexSearch(p) {
           if ((++step & 255) === 0 && Date.now() > deadline) { timedOut = true; break; }
           const startLine = lineOfOffset(lineStarts, m.index);
           if (startLine < all.length) {
-            inFile++;
-            if (!p.one && inFile > p.maxPerFile) { busyFiles.push(item.shown); break; }
             const endOffset = m[0].length > 0 ? m.index + m[0].length - 1 : m.index;
             const endLine = Math.min(all.length - 1, lineOfOffset(lineStarts, endOffset));
             for (let ln = startLine; ln <= endLine; ln++) {
               if (emitted.has(ln)) continue;
               emitted.add(ln);
+              linesInFile++;
+              if (!p.one && linesInFile > p.maxPerFile) { busyFiles.push(item.shown); hitFileCap = true; break; }
               if (lines.length <= p.maxLines) {
                 lines.push(`${item.shown}:${ln + 1}:${all[ln].clean.length > 300 ? aroundMatch(all[ln].clean, re) : all[ln].clean}`);
               } else {
                 break;
               }
             }
-            if (lines.length > p.maxLines) break;
+            if (hitFileCap || lines.length > p.maxLines) break;
           }
           if (m[0].length === 0) {
             globalRe.lastIndex++;
