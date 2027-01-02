@@ -207,15 +207,65 @@
     return String(text ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
-  const PATHLIKE = /^(?:[\w.-]+\/)*[\w.-]+\.[A-Za-z0-9]{1,8}(?::\d+)?$|^(?:[\w.-]+\/)+[\w.-]+(?::\d+)?$/;
+  const PATHLIKE = /^(?:[\w.-]+\/)*[\w.-]+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?|#L?\d+(?:[C:]\d+)?(?:-L?\d+(?:[C:]\d+)?)?)?$|^(?:[\w.-]+\/)+[\w.-]+(?::\d+(?::\d+)?|#L?\d+(?:[C:]\d+)?(?:-L?\d+(?:[C:]\d+)?)?)?$/i;
+  const FILE_URL_RE = /^file:\/\/[^\x00-\x1f\s"'<>`]+$/i;
 
   /** Code block languages that are a shell's: their blocks get Paste in terminal. */
   const SHELL_LANGS = new Set(["powershell", "ps", "ps1", "pwsh", "posh", "bash", "sh", "shell", "zsh", "console", "terminal", "cmd", "bat", "batch"]);
   /** Code block languages rendered in Solder Live Preview. */
   const PREVIEW_LANGS = new Set(["html", "htm", "svg", "md", "markdown"]);
-  const PREVIEW_EXT_RE = /\.(?:html?|svg|md|markdown)(?::\d+)?$/i;
+  const PREVIEW_EXT_RE = /\.(?:html?|svg|md|markdown)$/i;
   const LOCALHOST_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|[a-z0-9-]+\.localhost)(?::\d{2,5})?(?:\/[^\x00\s"'<>`)\]}]*)?$/i;
   const LOCALHOST_BARE_RE = /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|[a-z0-9-]+\.localhost)(?::\d{2,5})?(?:\/[^\x00\s"'<>`)\]}]*)?/gi;
+
+  /** Whether a non-http(s) Markdown link target is a safe file/path reference (blocks javascript:, command:, vscode:, etc.). @param {string} address */
+  function isSafePathTarget(address) {
+    const raw = String(address || "").trim();
+    if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return false;
+    if (/^solder:(?:help|docs|reference)$/i.test(raw)) return true;
+    if (/^file:\//i.test(raw)) return true;
+    if (/^[a-z]:[\\/]/i.test(raw)) return true;
+    if (/^[\\/]{2}[.?][\\/]/.test(raw)) return false;
+    if (/^(?:javascript|vbscript|data|command|vscode|vscode-insiders|blob|about|http|https|mailto|tel|sms|ftp|ftps|ssh|git|ws|wss|chrome|edge|ms-[a-z0-9-]+):/i.test(raw)) return false;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) return false;
+    if (/^[a-z][a-z0-9+.-]+:/i.test(raw)) {
+      return /^[a-z0-9._+-]+:\d+(?::\d+)?(?:#L?\d+(?:[C:]\d+)?(?:-L?\d+(?:[C:]\d+)?)?)?$/i.test(raw);
+    }
+    return true;
+  }
+
+  /** Split a path or `file://` link into `{ path, line?, column?, endLine?, endColumn? }`. @param {string} raw */
+  function splitPathRef(raw) {
+    let text = String(raw || "").trim();
+    /** @type {number | undefined} */ let line;
+    /** @type {number | undefined} */ let column;
+    /** @type {number | undefined} */ let endLine;
+    /** @type {number | undefined} */ let endColumn;
+    const hashAt = text.indexOf("#");
+    if (hashAt > 0) {
+      const frag = text.slice(hashAt + 1);
+      const lm = /^L(\d+)(?:[C:](\d+))?(?:-L?(\d+)(?:[C:](\d+))?)?$/i.exec(frag)
+        || /^(\d+)(?:[:,](\d+))?(?:-(\d+)(?:[:,](\d+))?)?$/.exec(frag);
+      if (lm) {
+        line = Number(lm[1]);
+        if (lm[2]) column = Number(lm[2]);
+        if (lm[3]) endLine = Number(lm[3]);
+        if (lm[4]) endColumn = Number(lm[4]);
+        text = text.slice(0, hashAt);
+      } else if (/^file:/i.test(text)) {
+        text = text.slice(0, hashAt);
+      }
+    }
+    if (line === undefined) {
+      const cm = /^(.+?):(\d+)(?::(\d+))?$/.exec(text);
+      if (cm && !/^[a-z]$/i.test(cm[1]) && !/^file:\/+$/i.test(cm[1])) {
+        text = cm[1];
+        line = Number(cm[2]);
+        if (cm[3]) column = Number(cm[3]);
+      }
+    }
+    return { path: text, line, column, endLine, endColumn };
+  }
 
   /** Inline Markdown on one escaped line. @param {string} raw */
   function inline(raw) {
@@ -237,13 +287,15 @@
       if (code === undefined) return m;
       return as === "tag" ? `<code>${escape(code)}</code>` : as === "text" ? escape("`" + code + "`") : escape(code);
     });
-    text = escape(text).replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (_m, label, href) => {
-      const address = codeIn(href, "text");
+    text = escape(text).replace(/\[([^\]\n]+)\]\((?:&lt;((?:(?!&lt;|&gt;)[^\n])+)&gt;|((?:[^()\s]|\([^()\s]*\))+))\)/g, (_m, label, angleHref, plainHref) => {
+      const address = codeIn(angleHref ?? plainHref, "text");
       links.push(LOCALHOST_URL_RE.test(address)
         ? `<a href="#" class="local-link" data-local-url="${address}" title="Open ${address} in VS Code's Integrated Browser">${codeIn(emphasis(label), "tag")}</a>`
-        : /^https?:/i.test(address)
+        : /^https?:\/\//i.test(address)
           ? `<a href="${address}" title="${address}">${codeIn(emphasis(label), "tag")}</a>`
-          : `<a href="#" class="path-link" data-path="${address}"><code class="path">${codeIn(label, "bare")}</code></a>`);
+          : isSafePathTarget(address)
+            ? `<a href="#" class="path-link" data-path="${address}"><code class="path">${codeIn(label, "bare")}</code></a>`
+            : codeIn(emphasis(label), "tag"));
       return `\u0001${links.length - 1}\u0001`;
     });
     // Bare localhost dev-server URLs in prose open directly in VS Code's Integrated Browser.
@@ -260,7 +312,7 @@
       if (code === undefined) return m; // NULs in the text itself (a model can send them), not a placeholder
       const trimmed = code.trim();
       if (LOCALHOST_URL_RE.test(trimmed)) return `<a href="#" class="local-link" data-local-url="${escape(trimmed)}" title="Open ${escape(trimmed)} in VS Code's Integrated Browser"><code>${escape(code)}</code></a>`;
-      return PATHLIKE.test(trimmed) ? `<a href="#" class="path-link" data-path="${escape(trimmed)}"><code class="path">${escape(code)}</code></a>` : `<code>${escape(code)}</code>`;
+      return (PATHLIKE.test(trimmed) || FILE_URL_RE.test(trimmed)) ? `<a href="#" class="path-link" data-path="${escape(trimmed)}"><code class="path">${escape(code)}</code></a>` : `<code>${escape(code)}</code>`;
     });
   }
 
@@ -3524,7 +3576,7 @@
     closeMenus();
     pathFor = link;
     const entry = (/** @type {string} */ action, /** @type {string} */ label) => `<button role="menuitem" tabindex="-1" data-path-action="${action}">${label}</button>`;
-    const canPreview = PREVIEW_EXT_RE.test(String(link.dataset.path || ""));
+    const canPreview = PREVIEW_EXT_RE.test(splitPathRef(String(link.dataset.path || "")).path.replace(/\?.*$/, ""));
     pathActions.innerHTML = [entry("copy", "Copy"), entry("copyPath", "Copy as path"), `<div class="sep" role="separator"></div>`,
       entry("open", "Open in VS Code"), ...(canPreview ? [entry("preview", "Preview in Solder")] : []), entry("reveal", "Show in Explorer"), entry("saveAs", "Save copy to…")].join("");
     pathActions.classList.remove("hidden");
@@ -4981,8 +5033,8 @@
       renderTranscript();
     } else if (d.path !== undefined) {
       event.preventDefault();
-      const [file, line] = String(d.path).split(/:(\d+)$/);
-      vscode.postMessage({ type: "openFile", path: file, line: line ? Number(line) : undefined });
+      const ref = splitPathRef(String(d.path));
+      vscode.postMessage({ type: "openFile", path: ref.path, line: ref.line, column: ref.column, endLine: ref.endLine, endColumn: ref.endColumn });
     } else if (el.matches("pre .paste")) {
       const code = el.closest("pre")?.querySelector("code")?.textContent || "";
       vscode.postMessage({ type: "pasteInTerminal", text: code });
@@ -5018,7 +5070,7 @@
   autosize();
   vscode.postMessage({ type: "ready" });
   // @ts-ignore: for the browser preview harness
-  window.__solder = { markdown, pasteAsChip, revealTake, changeLines, workedFor, formatClock, duration, runDuration, elapsed, modelMenuHtml, footerHtml, itemHtml, foldHtml, step, askHistoryHtml, renderAskDock, composerBarHtml, attachmentChipHtml, visibleWindow, splitCompletedBlocks,
+  window.__solder = { markdown, splitPathRef, pasteAsChip, revealTake, changeLines, workedFor, formatClock, duration, runDuration, elapsed, modelMenuHtml, footerHtml, itemHtml, foldHtml, step, askHistoryHtml, renderAskDock, composerBarHtml, attachmentChipHtml, visibleWindow, splitCompletedBlocks,
     tableToTsv, failedStepLabel, isRealStepFailure, chatRowHtml,
     projectsHtml: (/** @type {any} */ p) => (p.page ? projectPageHtml(p) : projectListHtml(p)) };
 })();

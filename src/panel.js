@@ -13,6 +13,7 @@ const crypto = require("node:crypto");
 // Identify a connection without retaining the client or credentials in completed workers.
 const workerRoutes = new WeakMap();
 const path = require("node:path");
+const { fileURLToPath } = require("node:url");
 const { writeZip } = require("./zip.js");
 const { exportGuard } = require("./export-guard.js");
 const { powershellWrap } = require("./paste.js");
@@ -4839,16 +4840,17 @@ class SolderPanel {
       case "previewAction": return this.previewAction(String(message.id || ""), message.action === "fix" ? "fix" : "explain");
       case "previewFile": {
         const raw = String(message.path || "").slice(0, 2000);
-        const [file] = raw.split(/:(\d+)$/);
+        let parsed;
+        try { parsed = parseChatFileRef(raw); } catch { vscode.window.showWarningMessage(`Solder: couldn't preview ${raw}.`); return; }
         let target;
-        try { target = this.shownChatPath(file); } catch { vscode.window.showWarningMessage(`Solder: couldn't preview ${file}.`); return; }
-        if (!fs.existsSync(target.full)) { vscode.window.showWarningMessage(`Solder: couldn't find ${file}.`); return; }
+        try { target = this.shownChatPath(parsed.path, parsed); } catch { vscode.window.showWarningMessage(`Solder: couldn't preview ${parsed.path}.`); return; }
+        if (!fs.existsSync(target.full)) { vscode.window.showWarningMessage(`Solder: couldn't find ${parsed.path}.`); return; }
         if (!target.inside && !target.scratch && !this.tools.inScratch(target.full)) {
           vscode.window.showWarningMessage("Solder only previews files inside the workspace or scratch folder.");
           return;
         }
         const ok = await this.openPreviewFile(target.full, { focus: true });
-        if (!ok) vscode.window.showWarningMessage(`Solder: couldn't preview ${file}.`);
+        if (!ok) vscode.window.showWarningMessage(`Solder: couldn't preview ${parsed.path}.`);
         return;
       }
       case "previewCode": {
@@ -5005,7 +5007,7 @@ class SolderPanel {
         }
         return;
       }
-      case "openFile": return this.openFile(message.path, message.line);
+      case "openFile": return this.openFile(message.path, message.line, message.column, message.endLine, message.endColumn);
       case "pathAction": return this.pathAction(String(message.action || ""), String(message.path || "").slice(0, 2000), String(message.shown || "").slice(0, 2000));
       case "folder": return this.chooseFolder();
       case "clearFolder": return this.setFolder("");
@@ -6306,16 +6308,38 @@ class SolderPanel {
     }
   }
 
-  /** @param {string} file @param {number} [line] */
-  async openFile(file, line) {
+  /** @param {string} file @param {number} [line] @param {number} [column] @param {number} [endLine] @param {number} [endColumn] */
+  async openFile(file, line, column, endLine, endColumn) {
+    let parsed;
+    try { parsed = parseChatFileRef(file, { line, column, endLine, endColumn }); }
+    catch { vscode.window.showWarningMessage(`Solder: couldn't open ${file}.`); return; }
     let target;
-    try { target = this.shownChatPath(file); } catch { vscode.window.showWarningMessage(`Solder: couldn't open ${file}.`); return; }
+    try { target = this.shownChatPath(parsed.path, parsed); }
+    catch { vscode.window.showWarningMessage(`Solder: couldn't open ${parsed.path}.`); return; }
+    if (!fs.existsSync(target.full)) {
+      vscode.window.showWarningMessage(`Solder: couldn't find ${parsed.path}.`);
+      return;
+    }
     try {
       const document = await vscode.workspace.openTextDocument(target.uri);
-      const position = new vscode.Position(Math.max(0, (line || 1) - 1), 0);
-      await vscode.window.showTextDocument(document, { selection: new vscode.Range(position, position), preview: true });
+      const startLine = Math.max(0, (parsed.line || 1) - 1);
+      const startCol = Math.max(0, (parsed.column || 1) - 1);
+      const start = new vscode.Position(startLine, startCol);
+      let end = start;
+      if (parsed.endLine && parsed.endLine >= (parsed.line || 1)) {
+        const endLineIdx = Math.max(0, parsed.endLine - 1);
+        if (parsed.endColumn) {
+          end = new vscode.Position(endLineIdx, Math.max(0, parsed.endColumn - 1));
+        } else if (parsed.endLine > (parsed.line || 1) && typeof document.lineCount === "number" && document.lineCount > 0 && typeof document.lineAt === "function") {
+          const clamped = Math.min(document.lineCount - 1, endLineIdx);
+          end = new vscode.Position(clamped, document.lineAt(clamped).text.length);
+        } else if (parsed.endLine > (parsed.line || 1)) {
+          end = new vscode.Position(endLineIdx, 0);
+        }
+      }
+      await vscode.window.showTextDocument(document, { selection: new vscode.Range(start, end), preview: true });
     } catch {
-      vscode.window.showWarningMessage(`Solder: couldn't open ${file}.`);
+      vscode.window.showWarningMessage(`Solder: couldn't open ${parsed.path}.`);
     }
   }
 
@@ -6325,26 +6349,27 @@ class SolderPanel {
    * @param {string} action @param {string} given the path the link holds (a line may follow: a.js:12) @param {string} shown
    */
   async pathAction(action, given, shown) {
-    const [file, line] = given.split(/:(\d+)$/);
     if (action === "copy") { await vscode.env.clipboard.writeText(shown || given); return; }
-    if (action === "open") return this.openFile(file, line ? Number(line) : undefined);
+    if (action === "open") return this.openFile(given);
     if (action !== "copyPath" && action !== "reveal" && action !== "saveAs" && action !== "preview") return;
+    let parsed;
+    try { parsed = parseChatFileRef(given); } catch { vscode.window.showWarningMessage(`Solder: ${given} isn't a path that can be used here.`); return; }
     let target;
-    try { target = this.shownChatPath(file); } catch { vscode.window.showWarningMessage(`Solder: ${file} isn't a path that can be used here.`); return; }
+    try { target = this.shownChatPath(parsed.path, parsed); } catch { vscode.window.showWarningMessage(`Solder: ${parsed.path} isn't a path that can be used here.`); return; }
     if (action === "copyPath") { await vscode.env.clipboard.writeText(target.full); return; }
-    if (!fs.existsSync(target.full)) { vscode.window.showWarningMessage(`Solder: couldn't find ${file}.`); return; }
+    if (!fs.existsSync(target.full)) { vscode.window.showWarningMessage(`Solder: couldn't find ${parsed.path}.`); return; }
     if (action === "preview") {
       if (!target.inside && !target.scratch && !this.tools.inScratch(target.full)) {
         vscode.window.showWarningMessage("Solder only previews files inside the workspace or scratch folder.");
         return;
       }
       const ok = await this.openPreviewFile(target.full, { focus: true });
-      if (!ok) vscode.window.showWarningMessage(`Solder: couldn't preview ${file}.`);
+      if (!ok) vscode.window.showWarningMessage(`Solder: couldn't preview ${parsed.path}.`);
       return;
     }
     if (action === "reveal") { await vscode.commands.executeCommand("revealFileInOS", target.uri); return; }
-    try { if (!fs.statSync(target.full).isFile()) { vscode.window.showWarningMessage(`Solder: ${file} isn't a file.`); return; } }
-    catch { vscode.window.showWarningMessage(`Solder: couldn't read ${file}.`); return; }
+    try { if (!fs.statSync(target.full).isFile()) { vscode.window.showWarningMessage(`Solder: ${parsed.path} isn't a file.`); return; } }
+    catch { vscode.window.showWarningMessage(`Solder: couldn't read ${parsed.path}.`); return; }
     const base = this.chatFolderPath(this.chat) || this.tools.base() || path.dirname(target.full);
     const dest = await vscode.window.showSaveDialog({
       defaultUri: vscode.Uri.file(path.join(base, path.basename(target.full))),
@@ -6367,15 +6392,17 @@ class SolderPanel {
    * A path in the chat that's shown, as its own folder resolves it: while a task runs in another chat, the tools keep
    * that task's folder, so the shown chat's is used for this one path and the task's put straight back (nothing runs
    * in between: resolving doesn't wait). When the path isn't in the workspace, also checks the shown chat's scratch
-   * folder so clickable references like `scratch/probe.js` or `probe.js` open directly. @param {string} file
+   * folder so clickable references like `scratch/probe.js` or `probe.js` open directly.
+   * @param {string} file @param {{path: string}} [parsed]
    */
-  shownChatPath(file) {
+  shownChatPath(file, parsed = undefined) {
+    const ref = parsed || parseChatFileRef(file);
     this.useChat(this.chat);
-    const target = this.tools.resolve(file);
+    const target = this.tools.resolve(ref.path);
     if (fs.existsSync(target.full)) return target;
     const scratch = this.chat?.id ? this.tools.scratchPath(this.chat.id) : "";
     if (!scratch || !fs.existsSync(scratch)) return target;
-    const raw = String(file ?? "").trim().replace(/^["']|["']$/g, "");
+    const raw = String(ref.path ?? "").trim().replace(/^["']|["']$/g, "");
     if (!raw || path.isAbsolute(raw)) return target;
     const norm = raw.replace(/\\/g, "/").replace(/^\.\//, "");
     /** @type {string[]} */
@@ -7169,4 +7196,111 @@ function parseReviewArg(raw) {
   return { fork: false, base: trimmed };
 }
 
-module.exports = { SolderPanel, KEY, withoutControls, cleanCommitMessage, parseReviewArg };
+/** Parse `#L10`, `#L10-L20`, `#L10C4`, `#L10C4-L20C8`, `#10`, `#10:4`, `#10,4` fragments. @param {string} hash */
+function parseLineFragment(hash) {
+  const frag = String(hash || "").replace(/^#/, "");
+  const m = /^L(\d+)(?:[C:](\d+))?(?:-L?(\d+)(?:[C:](\d+))?)?$/i.exec(frag)
+    || /^(\d+)(?:[:,](\d+))?(?:-(\d+)(?:[:,](\d+))?)?$/.exec(frag);
+  if (!m) return null;
+  const posInt = (/** @type {string | undefined} */ v) => {
+    const n = Number(v);
+    return Number.isSafeInteger(n) && n >= 1 ? n : undefined;
+  };
+  const line = posInt(m[1]);
+  if (!line) return null;
+  return { line, column: posInt(m[2]), endLine: posInt(m[3]), endColumn: posInt(m[4]) };
+}
+
+/**
+ * Parse a clickable chat file reference — workspace/local path, `solder:help`, or `file://` URI — into a clean
+ * filesystem path plus optional 1-based line/column range. Rejects unsafe URI schemes (`javascript:`, `command:`,
+ * `vscode:`, `data:`, etc.), malformed `file:` URIs, control characters, and Windows device/namespace prefixes.
+ * @param {string} raw
+ * @param {{line?: number, column?: number, endLine?: number, endColumn?: number}} [fallback]
+ * @returns {{path: string, line?: number, column?: number, endLine?: number, endColumn?: number, fromFileUrl: boolean}}
+ */
+function parseChatFileRef(raw, fallback = undefined) {
+  const posInt = (/** @type {any} */ v) => {
+    const n = Number(v);
+    return Number.isSafeInteger(n) && n >= 1 ? n : undefined;
+  };
+  let text = String(raw ?? "").trim().replace(/^["']|["']$/g, "");
+  if (text.startsWith("<") && text.endsWith(">")) text = text.slice(1, -1).trim();
+  if (!text) throw new Error("Empty file path");
+  if (/[\x00-\x1f\x7f]/.test(text)) throw new Error("Invalid control character in file path");
+
+  const basePos = {
+    line: posInt(fallback?.line),
+    column: posInt(fallback?.column),
+    endLine: posInt(fallback?.endLine),
+    endColumn: posInt(fallback?.endColumn),
+  };
+  const mergePos = (/** @type {{line?: number, column?: number, endLine?: number, endColumn?: number} | null} */ p) => ({
+    line: p?.line ?? basePos.line,
+    column: p?.column ?? (p?.line !== undefined ? undefined : basePos.column),
+    endLine: p?.endLine ?? (p?.line !== undefined ? undefined : basePos.endLine),
+    endColumn: p?.endColumn ?? (p?.line !== undefined ? undefined : basePos.endColumn),
+  });
+
+  if (/^solder:(?:help|docs|reference)$/i.test(text)) {
+    return { path: text, ...mergePos(null), fromFileUrl: false };
+  }
+
+  if (/^file:/i.test(text)) {
+    if (!/^file:\//i.test(text)) throw new Error("Invalid file URI");
+    let url = new URL(text);
+    const fragPos = url.hash ? parseLineFragment(url.hash) : null;
+    url.hash = "";
+    url.search = "";
+    if (!url.hostname && /^\/\/[^/]+\/[^/]+/.test(url.pathname)) {
+      url = new URL("file:" + url.pathname);
+    }
+    if (url.hostname === "." || url.hostname === "?") throw new Error("Invalid file URI host");
+    if (url.hostname && !/^\/[^/]+(?:\/|$)/.test(url.pathname)) throw new Error("Invalid UNC file URI");
+    let fsPath = fileURLToPath(url);
+    if (!fsPath || /[\x00-\x1f\x7f]/.test(fsPath)) throw new Error("Invalid decoded file path");
+    if (/^[a-z]:$/i.test(fsPath) || /^[\\/]{2}[.?][\\/]/.test(fsPath)) throw new Error("Invalid Windows path");
+    let pos = fragPos;
+    if (!pos) {
+      const cm = /^(.+?):(\d+)(?::(\d+))?$/.exec(fsPath);
+      if (cm && !/^[a-z]$/i.test(cm[1])) {
+        fsPath = cm[1];
+        pos = { line: posInt(cm[2]), column: posInt(cm[3]), endLine: undefined, endColumn: undefined };
+      }
+    }
+    if (/^[a-z]:$/i.test(fsPath)) throw new Error("Invalid Windows drive path");
+    return { path: fsPath, ...mergePos(pos), fromFileUrl: true };
+  }
+
+  if (/^[\\/]{2}[.?][\\/]/.test(text)) throw new Error("Invalid Windows namespace path");
+  if (!/^[a-z]:[\\/]/i.test(text)) {
+    if (/^(?:javascript|vbscript|data|command|vscode|vscode-insiders|blob|about|http|https|mailto|tel|sms|ftp|ftps|ssh|git|ws|wss|chrome|edge|ms-[a-z0-9-]+):/i.test(text)) {
+      throw new Error("Unsupported URI scheme");
+    }
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) throw new Error("Unsupported URI scheme");
+    if (/^[a-z][a-z0-9+.-]+:/i.test(text) && !/^[a-z0-9._+-]+:\d+(?::\d+)?(?:#L?\d+(?:[C:]\d+)?(?:-L?\d+(?:[C:]\d+)?)?)?$/i.test(text)) {
+      throw new Error("Unsupported URI scheme");
+    }
+  }
+
+  /** @type {{line?: number, column?: number, endLine?: number, endColumn?: number} | null} */
+  let pos = null;
+  const hashAt = text.indexOf("#");
+  if (hashAt > 0) {
+    const parsedFrag = parseLineFragment(text.slice(hashAt + 1));
+    if (parsedFrag) {
+      pos = parsedFrag;
+      text = text.slice(0, hashAt);
+    }
+  }
+  if (!pos) {
+    const cm = /^(.+?):(\d+)(?::(\d+))?$/.exec(text);
+    if (cm && !/^[a-z]$/i.test(cm[1])) {
+      text = cm[1];
+      pos = { line: posInt(cm[2]), column: posInt(cm[3]), endLine: undefined, endColumn: undefined };
+    }
+  }
+  return { path: text, ...mergePos(pos), fromFileUrl: false };
+}
+
+module.exports = { SolderPanel, KEY, withoutControls, cleanCommitMessage, parseReviewArg, parseChatFileRef };
