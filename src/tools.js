@@ -3862,9 +3862,10 @@ class WorkspaceTools {
       const heard = await waiting;
       list = [[file.uri, vscode.languages.getDiagnostics(file.uri)]];
       if (bg?.opened) {
-        const canForce = bg.autoActivated && !bg.touched() && !this.dirty(file.full);
+        const touched = bg.touched();
+        const canForce = bg.autoActivated && !touched && !this.dirty(file.full);
         bg.dispose();
-        await closeTab(file, canForce);
+        if (!touched) await closeTab(file, canForce, bg.tab);
       }
       // A clean file reports nothing (VS Code says nothing when an empty list stays empty), so silence is
       // "no problems" only where this kind of file does get checked.
@@ -4076,7 +4077,7 @@ class WorkspaceTools {
       if (!plan.tab) w.start(plan.language);
       return w;
     });
-    /** @type {{file: any, bgClosed: boolean, bg: {opened: boolean, autoActivated: boolean, touched: () => boolean, dispose: () => void}}[]} */
+    /** @type {{file: any, bgClosed: boolean, bg: {opened: boolean, tab: vscode.Tab | null, autoActivated: boolean, touched: () => boolean, dispose: () => void}}[]} */
     const opened = [];
     /** @type {Set<string>} */
     const bgLoaded = new Set();
@@ -4160,13 +4161,14 @@ class WorkspaceTools {
       // Snapshot user-touch state and dispose listeners before closing tabs so closing one tab doesn't trigger
       // active-editor events for another. Close inactive tabs before any auto-activated tab.
       const toClose = opened.map((item) => {
-        const force = item.bg.autoActivated && !item.bg.touched() && !this.dirty(item.file.full);
+        const touched = item.bg.touched();
+        const force = item.bg.autoActivated && !touched && !this.dirty(item.file.full);
         item.bg.dispose();
-        return { file: item.file, bgClosed: item.bgClosed, force };
+        return { file: item.file, bgClosed: item.bgClosed, tab: item.bg.tab, touched, force };
       });
       toClose.sort((a, b) => Number(a.force) - Number(b.force));
       for (const item of toClose) {
-        await closeTab(item.file, item.force);
+        if (!item.touched) await closeTab(item.file, item.force, item.tab);
         if (item.bgClosed) bgLoaded.add(item.file.full.toLowerCase());
       }
       if (bgSet) {
@@ -5895,69 +5897,72 @@ function stripSignatureBlock(text) {
 /** Whether a file is shown in an editor tab (not just opened by Solder in the background). @param {string} full */
 /**
  * Open a file in a tab without bringing it forward (the editor in view and the cursor stay where they are). Pinned,
- * so it doesn't replace a preview tab. When no editor was open before, VS Code activates the only tab automatically:
- * track whether the user interacts with it so cleanup can close a clean diagnostic-only tab without touching user tabs.
- * @param {any} file @returns {Promise<{opened: boolean, autoActivated: boolean, touched: () => boolean, dispose: () => void}>}
+ * so it doesn't replace a preview tab. Records the exact VS Code Tab instance created and tracks user interaction
+ * (cursor/selection move, edit, close/reopen, or split) so cleanup only ever closes that exact untouched clean tab.
+ * @param {any} file @returns {Promise<{opened: boolean, tab: vscode.Tab | null, autoActivated: boolean, touched: () => boolean, dispose: () => void}>}
  */
 async function openInBackground(file) {
-  const noop = { opened: false, autoActivated: false, touched: () => false, dispose: () => {} };
+  const noop = { opened: false, tab: /** @type {vscode.Tab | null} */ (null), autoActivated: false, touched: () => false, dispose: () => {} };
   const key = file.full.toLowerCase();
+  const allTabs = () => (vscode.window?.tabGroups?.all ?? []).flatMap((group) => group.tabs);
+  const tabMatchesPath = (/** @type {vscode.Tab} */ tab) => {
+    const uri = /** @type {any} */ (tab.input)?.uri;
+    return !!uri && uri.scheme === "file" && uri.fsPath.toLowerCase() === key;
+  };
   const before = vscode.window.activeTextEditor;
   const hadTab = shownInEditor(file.full);
+  const tabsBefore = new Set(allTabs());
   try { await vscode.commands.executeCommand("vscode.open", file.uri, { background: true, preview: false, preserveFocus: true }); }
   catch { return noop; }
+  const openedTab = allTabs().find((tab) => !tabsBefore.has(tab) && tabMatchesPath(tab)) ?? null;
   const now = vscode.window.activeTextEditor;
   const activatedSelf = !!now && now.document.uri.fsPath.toLowerCase() === key;
   if (before && now && now !== before && activatedSelf) {
-    await closeTab(file, true); // this VS Code ignored "background": put the view back as it was
+    if (openedTab) await closeTab(file, true, openedTab); // this VS Code ignored "background": put the view back as it was
     return noop;
   }
-  if (!shownInEditor(file.full)) return noop;
+  if (!openedTab) return noop;
   // Empty editor area: VS Code activates the newly created tab automatically even with background:true.
-  const autoActivated = !before && !hadTab && (activatedSelf || tabIsActive(file.full));
+  const autoActivated = !before && !hadTab && (activatedSelf || !!openedTab.isActive);
   let userTouched = false;
   /** @type {{dispose: () => void}[]} */
   const subs = [];
-  if (autoActivated) {
-    const onActive = vscode.window.onDidChangeActiveTextEditor?.((ed) => {
-      if (ed && ed.document?.uri?.fsPath?.toLowerCase() !== key) userTouched = true;
-    });
-    const onSel = vscode.window.onDidChangeTextEditorSelection?.((ev) => {
-      if (ev.textEditor?.document?.uri?.fsPath?.toLowerCase() === key && ev.kind) userTouched = true;
-    });
-    const onDoc = vscode.workspace.onDidChangeTextDocument?.((ev) => {
-      if (ev.document?.isDirty && ev.document?.uri?.fsPath?.toLowerCase() === key) userTouched = true;
-    });
-    if (onActive) subs.push(onActive);
-    if (onSel) subs.push(onSel);
-    if (onDoc) subs.push(onDoc);
-  }
+  const onSel = vscode.window.onDidChangeTextEditorSelection?.((ev) => {
+    if (ev.kind && ev.textEditor?.document?.uri?.fsPath?.toLowerCase() === key) userTouched = true;
+  });
+  const onDoc = vscode.workspace.onDidChangeTextDocument?.((ev) => {
+    if (ev.document?.isDirty && ev.document?.uri?.fsPath?.toLowerCase() === key) userTouched = true;
+  });
+  const onTabs = vscode.window.tabGroups?.onDidChangeTabs?.((ev) => {
+    if (ev.closed?.includes(openedTab) || ev.opened?.some((tab) => tab !== openedTab && tabMatchesPath(tab))) {
+      userTouched = true;
+    }
+  });
+  if (onSel) subs.push(onSel);
+  if (onDoc) subs.push(onDoc);
+  if (onTabs) subs.push(onTabs);
   return {
     opened: true,
+    tab: openedTab,
     autoActivated,
     touched: () => userTouched,
     dispose: () => { for (const s of subs) try { s.dispose(); } catch { /* ignore */ } },
   };
 }
 
-/** Whether a file currently has an active tab in any editor group. @param {string} full */
-function tabIsActive(full) {
-  const key = full.toLowerCase();
-  return (vscode.window?.tabGroups?.all ?? []).some((group) => group.tabs.some((tab) => {
-    const uri = /** @type {any} */ (tab.input)?.uri;
-    return !!uri && uri.scheme === "file" && uri.fsPath.toLowerCase() === key && !!tab.isActive;
-  }));
-}
-
-/** Close the tabs Solder opened on a file for a check (one with unsaved changes, or one the user activated, stays). @param {any} file @param {boolean} [force] */
-async function closeTab(file, force = false) {
+/** Close the specific Tab opened by Solder for a check (never closes dirty tabs, user-reopened/split tabs, or active tabs unless `force`).
+ * @param {any} file @param {boolean} [force] @param {vscode.Tab | null} [targetTab] */
+async function closeTab(file, force = false, targetTab = null) {
   const key = file.full.toLowerCase();
   const doc = vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath.toLowerCase() === key);
   if (doc?.isDirty) return;
-  const tabs = vscode.window.tabGroups.all.flatMap((group) => group.tabs).filter((tab) => {
-    const uri = /** @type {any} */ (tab.input)?.uri;
-    return !!uri && uri.scheme === "file" && uri.fsPath.toLowerCase() === key && !tab.isDirty && (force || !tab.isActive);
-  });
+  const liveTabs = (vscode.window?.tabGroups?.all ?? []).flatMap((group) => group.tabs);
+  const tabs = targetTab
+    ? (liveTabs.includes(targetTab) && !targetTab.isDirty && (force || !targetTab.isActive) ? [targetTab] : [])
+    : liveTabs.filter((tab) => {
+      const uri = /** @type {any} */ (tab.input)?.uri;
+      return !!uri && uri.scheme === "file" && uri.fsPath.toLowerCase() === key && !tab.isDirty && (force || !tab.isActive);
+    });
   if (tabs.length) await Promise.resolve(vscode.window.tabGroups.close(tabs, true)).catch(() => {});
 }
 

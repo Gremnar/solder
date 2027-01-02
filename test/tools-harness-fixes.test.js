@@ -552,6 +552,53 @@ test("P1-1, P1-2, P2-3 & P3-11: Review->Undo mixed-EOL fidelity, EOL-only undoSt
       await tools.undo(e2.change);
       await tools.undo(e1.change);
       assert.equal(fs.readFileSync(emptyPath, "utf8"), emptyOrig, "two successive Undos restore exact bytes");
+
+      // Exact Tab-instance & user-interaction protection: reopen-closed, split-right, and cursor-move-then-switch-away
+      // must NEVER close user-reopened, split, or interacted-with tabs.
+      const selListeners = new Set();
+      const tabListeners = new Set();
+      vscodeStub.window.onDidChangeTextEditorSelection = (/** @type {any} */ fn) => { selListeners.add(fn); return { dispose() { selListeners.delete(fn); } }; };
+      vscodeStub.window.tabGroups.onDidChangeTabs = (/** @type {any} */ fn) => { tabListeners.add(fn); return { dispose() { tabListeners.delete(fn); } }; };
+      try {
+        for (const mode of ["reopen", "split", "move-switch"]) {
+          tabs.length = 0;
+          vscodeStub.window.activeTextEditor = undefined;
+          const p = path.join(ws, `tab-${mode}.ts`);
+          fs.writeFileSync(p, "export const x: number = 1;\r\n// lf\n// end\r\n", "utf8");
+          vscodeStub.commands.executeCommand = async (/** @type {string} */ id, /** @type {any} */ uri, /** @type {any} */ pos) => {
+            if (id === "vscode.open" && uri.fsPath.toLowerCase() === p.toLowerCase()) {
+              const created = { input: { uri: uriOf(p) }, isDirty: false, isActive: true };
+              tabs.push(created);
+              vscodeStub.window.activeTextEditor = { document: { uri: uriOf(p) } };
+              setTimeout(() => {
+                if (mode === "reopen") {
+                  tabs.splice(tabs.indexOf(created), 1);
+                  const reopened = { input: { uri: uriOf(p) }, isDirty: false, isActive: true };
+                  tabs.push(reopened);
+                  for (const fn of tabListeners) fn({ closed: [created], opened: [reopened], changed: [] });
+                } else if (mode === "split") {
+                  const split = { input: { uri: uriOf(p) }, isDirty: false, isActive: true };
+                  tabs.push(split);
+                  for (const fn of tabListeners) fn({ closed: [], opened: [split], changed: [] });
+                } else if (mode === "move-switch") {
+                  for (const fn of selListeners) fn({ textEditor: { document: { uri: uriOf(p) } }, kind: 1, selections: [] });
+                  created.isActive = false;
+                  vscodeStub.window.activeTextEditor = { document: { uri: uriOf(path.join(ws, "other.md")) } };
+                }
+                report(p, []);
+              }, 5);
+              return undefined;
+            }
+            return origExec(id, uri, pos);
+          };
+          await tools.editFile({ path: `tab-${mode}.ts`, old_text: "= 1", new_text: "= 2" }, chat);
+          assert.equal(tabs.length, mode === "split" ? 2 : 1, `user-tab protection (${mode}) keeps user tab(s) open`);
+        }
+      } finally {
+        tabs.length = 0;
+        delete vscodeStub.window.onDidChangeTextEditorSelection;
+        delete vscodeStub.window.tabGroups.onDidChangeTabs;
+      }
     } finally {
       vscodeStub.commands.executeCommand = origExec;
       vscodeStub.window.activeTextEditor = undefined;

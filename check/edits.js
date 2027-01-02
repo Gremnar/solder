@@ -73,6 +73,50 @@ async function main() {
       !psEdit.failed && !psLoaded && psTabsNow === 0 && psMs < 500
       && fs.readFileSync(coldPs, "utf8") === "Write-Host 1\r\n# second\nWrite-Host 4\r\n",
       JSON.stringify({ psMs, psLoaded, psTabsNow, output: psEdit.output }));
+
+    // 0b. User interactions during an active diagnostic tab (reopen-closed, split-right, cursor-move-then-switch-away)
+    // must NEVER close the user's reopened, split, or interacted-with tab.
+    const interactNotes = path.join(ws, "interact-notes.md");
+    fs.writeFileSync(interactNotes, "# notes\n", "utf8");
+    const runInteractCase = async (label, fileName, action) => {
+      await vscode.commands.executeCommand("workbench.action.closeAllEditors");
+      const target = path.join(ws, fileName);
+      fs.writeFileSync(target, "export const v: number = 1;\r\n// second\n// third\r\n// fourth", "utf8");
+      let acted = false;
+      let actionDone = Promise.resolve();
+      const sub = vscode.window.tabGroups.onDidChangeTabs((ev) => {
+        if (acted) return;
+        if (ev.opened.some((t) => t.input?.uri?.fsPath?.toLowerCase() === target.toLowerCase())) {
+          acted = true;
+          actionDone = (async () => { await action(target); })();
+        }
+      });
+      try {
+        await tools.run("edit_file", { path: fileName, old_text: "= 1;", new_text: "= 2;" }, { chat, signal: AbortSignal.timeout(30000) });
+        await actionDone;
+      } finally { sub.dispose(); }
+      const openTabs = vscode.window.tabGroups.all.flatMap((g) => g.tabs)
+        .filter((t) => t.input?.uri?.fsPath?.toLowerCase() === target.toLowerCase());
+      await vscode.commands.executeCommand("workbench.action.closeAllEditors");
+      return { acted, count: openTabs.length };
+    };
+    const rReopen = await runInteractCase("reopen", "interact-reopen.ts", async (target) => {
+      await vscode.commands.executeCommand("workbench.action.closeActiveEditor");
+      await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(vscode.Uri.file(target)), { preview: false });
+    });
+    check("0b (reopen-closed during diagnostic check): preserves user-reopened tab",
+      rReopen.acted && rReopen.count === 1, JSON.stringify(rReopen));
+    const rSplit = await runInteractCase("split", "interact-split.ts", async () => {
+      await vscode.commands.executeCommand("workbench.action.splitEditorRight");
+    });
+    check("0b (split-right during diagnostic check): preserves both tabs",
+      rSplit.acted && rSplit.count === 2, JSON.stringify(rSplit));
+    const rMoveSwitch = await runInteractCase("move-switch", "interact-move.ts", async () => {
+      await vscode.commands.executeCommand("cursorDown");
+      await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(vscode.Uri.file(interactNotes)), { preview: false });
+    });
+    check("0b (cursor-move then switch-away): preserves interacted-with inactive tab",
+      rMoveSwitch.acted && rMoveSwitch.count === 1, JSON.stringify(rMoveSwitch));
   }
   const lf = path.join(ws, "line-endings.txt");
   fs.writeFileSync(lf, "one\ntwo\n");
