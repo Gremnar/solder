@@ -4276,17 +4276,21 @@ function stripAttachedKeep(content, keep, steerText) {
     if (head === keep) return trailing.join("\n\n");
     if (head.endsWith("\n\n" + keep)) return [head.slice(0, head.length - keep.length - 2), ...trailing].filter(Boolean).join("\n\n");
   }
-  // Legacy shape 2: <body?>\n\n<priorKeep>\n\n<reminders>\n\n<steer>
+  // Legacy shape 2: <body?>\n\n<priorKeep>\n\n<reminders>\n\n<steer(+optional context)>
   if (typeof steerText === "string" && steerText) {
-    const steerBlock = TEXTS.steer(steerText);
-    if (keep.endsWith("\n\n" + steerBlock) && content.endsWith("\n\n" + steerBlock)) {
-      const priorKeep = keep.slice(0, keep.length - steerBlock.length - 2);
-      const beforeSteer = content.slice(0, content.length - steerBlock.length - 2);
-      const split = splitTrailingReminders(beforeSteer);
-      if (split.trailing.length) {
-        if (split.head === priorKeep) return split.trailing.join("\n\n");
-        if (split.head.endsWith("\n\n" + priorKeep)) {
-          return [split.head.slice(0, split.head.length - priorKeep.length - 2), ...split.trailing].filter(Boolean).join("\n\n");
+    const steerHead = TEXTS.steer(steerText);
+    const at = keep.lastIndexOf("\n\n" + steerHead);
+    if (at > 0) {
+      const steerBlock = keep.slice(at + 2);
+      if ((steerBlock === steerHead || steerBlock.startsWith(steerHead + "\n\n")) && content.endsWith("\n\n" + steerBlock)) {
+        const priorKeep = keep.slice(0, at);
+        const beforeSteer = content.slice(0, content.length - steerBlock.length - 2);
+        const split = splitTrailingReminders(beforeSteer);
+        if (split.trailing.length) {
+          if (split.head === priorKeep) return split.trailing.join("\n\n");
+          if (split.head.endsWith("\n\n" + priorKeep)) {
+            return [split.head.slice(0, split.head.length - priorKeep.length - 2), ...split.trailing].filter(Boolean).join("\n\n");
+          }
         }
       }
     }

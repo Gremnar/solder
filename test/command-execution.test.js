@@ -8,7 +8,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { Engine, pinnedPrefixOf, parseArguments, labelOf, trim, outbound, transcriptOf } = require("../src/engine.js");
-const { ASK, RUN, TESTS, TEXTS, systemPrompt, toolDefinitions, testSystem, runSystem, ASSIST } = require("../src/prompt.js");
+const { ASK, CONTEXT, RUN, TESTS, TEXTS, systemPrompt, toolDefinitions, testSystem, runSystem, ASSIST } = require("../src/prompt.js");
 const { carryPieces, assistResult } = require("../src/assist.js");
 
 const args = { command: "npm test" };
@@ -726,22 +726,28 @@ test("Cold compaction via Engine.compactNow preserves short-result notes under h
     assert.equal(countOccurrences(payload, steerTok), 1, `maxRounds=${maxRounds} steer appears once`);
   }
 
-  // Legacy saved messages (reminder after keep, or reminder between note and steer) also deduplicate cleanly
-  // without touching arbitrary command output containing the same token.
+  // Legacy saved messages (reminder after keep, or reminder between note and steer with or without attached context)
+  // deduplicate cleanly without touching arbitrary command output containing the same token.
   const legacyChat = Engine.newChat();
   const legNote = TEXTS.userNote("LEGACY_NOTE_1");
   const legSteer = TEXTS.steer("LEGACY_STEER_2");
+  const legCtxSteer = TEXTS.steer("LEGACY_STEER_CTX\n\n" + CONTEXT.openFile("editor_ctx_483.js"));
   legacyChat.messages.push(
     { role: "user", content: "Legacy turn" },
     { role: "tool", tool_call_id: "l1", content: "Command · exit 0\nCommand output\nok\n\n" + legNote + "\n\n" + TEXTS.wrapUp(3),
       meta: { name: "run", summary: "Command · exit 0 · with your note", keep: legNote } },
     { role: "tool", tool_call_id: "l2", content: "Command · exit 0\nCommand output\nok\n\n" + legNote + "\n\n" + TEXTS.wrapUp(2) + "\n\n" + legSteer,
       meta: { name: "run", summary: "Command · exit 0 · with your note", keep: legNote + "\n\n" + legSteer, steer: "LEGACY_STEER_2" } },
-    { role: "tool", tool_call_id: "l3", content: "Command · exit 0\nCommand output\nECHO_TOKEN\n\n" + TEXTS.userNote("ECHO_TOKEN"),
+    { role: "tool", tool_call_id: "l3", content: "Edited a.js\n\n" + TEXTS.userNote("LEGACY_CTX_NOTE") + "\n\n" + TEXTS.groupChanges + "\n\n" + legCtxSteer,
+      meta: { name: "edit_file", summary: "Edited a.js · with your note", keep: TEXTS.userNote("LEGACY_CTX_NOTE") + "\n\n" + legCtxSteer, steer: "LEGACY_STEER_CTX" } },
+    { role: "tool", tool_call_id: "l4", content: "Command · exit 0\nCommand output\nECHO_TOKEN\n\n" + TEXTS.userNote("ECHO_TOKEN"),
       meta: { name: "run", summary: "Command · exit 0 · with your note", keep: TEXTS.userNote("ECHO_TOKEN") } },
   );
   const legTx = transcriptOf(legacyChat, 0, legacyChat.messages.length, 50_000);
   assert.equal(countOccurrences(legTx, "LEGACY_NOTE_1"), 2, "one per legacy message, never doubled");
   assert.equal(countOccurrences(legTx, "LEGACY_STEER_2"), 1, "legacy split steer appears once");
+  assert.equal(countOccurrences(legTx, "LEGACY_CTX_NOTE"), 1, "legacy split note with context steer appears once");
+  assert.equal(countOccurrences(legTx, "LEGACY_STEER_CTX"), 1, "legacy split steer with context appears once");
+  assert.equal(countOccurrences(legTx, "editor_ctx_483.js"), 1, "legacy attached open-file context appears once");
   assert.equal(countOccurrences(legTx, "ECHO_TOKEN"), 2, "command stdout copy preserved alongside single user note");
 });
