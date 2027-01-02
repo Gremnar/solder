@@ -138,13 +138,13 @@ const TOOLS = {
     start_line: { type: "integer", description: "First line for blame (1-based)." },
     end_line: { type: "integer", description: "Last line for blame (inclusive)." },
   }, []],
-  edit_file: ["Replace exact text in a file and save; returns any new problems. old_text must match once unless replace_all is true.", {
+  edit_file: ["Replace exact text in a file and save; returns its new problems. old_text must match once unless replace_all is true.", {
     path: { type: "string", description: "File path." },
     old_text: { type: "string", description: "Exact text to replace." },
     new_text: { type: "string", description: "Replacement text." },
     replace_all: { type: "boolean", description: "Replace every exact occurrence of old_text." },
   }, ["path", "old_text", "new_text"]],
-  write_file: ["Write a whole file and save, creating parent folders if needed; returns any new problems. Use edit_file for partial changes.", {
+  write_file: ["Write a whole file and save, creating parent folders if needed; returns its new problems. Use edit_file for partial changes.", {
     path: { type: "string", description: "File path." },
     content: { type: "string", description: "Complete file text." },
   }, ["path", "content"]],
@@ -466,7 +466,10 @@ const RESULTS = {
   signatureBroken: "This file was digitally signed, so this change makes its signature invalid: tell the user to sign it again.",
   readPart: (/** @type {number} */ start, /** @type {number} */ end, /** @type {number} */ total) =>
     `(lines ${start}–${end} of ${total}; ask for a range for more)`,
+  readUnsaved: "(Unsaved edits in editor: showing the unsaved buffer.)",
   readEmpty: "(the file is empty)",
+  reversedRange: (/** @type {number} */ start, /** @type {number} */ end) =>
+    `Invalid line range: end_line (${end}) is less than start_line (${start}).`,
   outlineHead: (/** @type {string} */ file, /** @type {number} */ lines) =>
     `${file}: ${lines.toLocaleString("en-US")} line${lines === 1 ? "" : "s"}. Each entry: kind, name, lines.`,
   outlineCapped: (/** @type {number} */ more) =>
@@ -511,11 +514,12 @@ change was undone in the editor too. Read it again before trying anything else.`
     `(${more.toLocaleString("en-US")} more left out; narrow it down with search and a glob if you need them)`,
   previewUnavailable: "(preview unavailable)",
   definitionCut: "(the rest of it is left out; read a range for more)",
-  noLanguageHits: (/** @type {string} */ name) => `VS Code's language support found nothing for ${name} (it may not cover \
-this kind of file, or may still be starting). Whole-word text matches instead, which can include comments, strings \
-and other things with the same name:`,
-  noHitsAtAll: (/** @type {string} */ name) => `VS Code's language support found nothing for ${name}, and there are no \
-whole-word text matches either.`,
+  noLanguageHits: (/** @type {string} */ name, /** @type {string} */ scope = "") => scope
+    ? `VS Code's language support found nothing for ${name} (it may not cover this kind of file, or may still be starting). Whole-word text matches in ${scope} instead (comments, strings and other occurrences included; use search to check elsewhere):`
+    : `VS Code's language support found nothing for ${name} (it may not cover this kind of file, or may still be starting). Whole-word text matches instead, which can include comments, strings and other things with the same name:`,
+  noHitsAtAll: (/** @type {string} */ name, /** @type {string} */ scope = "") => scope
+    ? `VS Code's language support found nothing for ${name}, and no whole-word text matches were found in ${scope}. Use search to check other files.`
+    : `VS Code's language support found nothing for ${name}, and no whole-word text matches were found in the workspace.`,
   noGit: "Git isn't available here (not installed, or blocked), so changes can't be shown.",
   notGit: (/** @type {string} */ where) => `${where} isn't in a git repository, so there are no changes to show.`,
   chooseGit: (/** @type {string[]} */ folders) => "Several workspace folders use Git. Give changes a path in one of them:\n" + folders.join("\n"),
@@ -557,6 +561,10 @@ code, so only its start is shown. Search for the names you need instead: that sh
   outsideNotShown: "(outside the workspace and your docs folders, so not shown: read_file it to see it, which asks the user first)",
   alsoDefined: (/** @type {string} */ name, /** @type {string[]} */ places) =>
     `(${name} is also defined in ${places.join(", ")}: these are the uses of the first. Give path and line for another's.)`,
+  otherOccurrences: (/** @type {string} */ name, /** @type {string} */ file, /** @type {number} */ usedLine, /** @type {number[]} */ otherLines) => {
+    const shown = otherLines.slice(0, 10).join(", ") + (otherLines.length > 10 ? `, … (+${otherLines.length - 10} more)` : "");
+    return `(Looked up ${name} at ${file}:${usedLine}. It also appears on line${otherLines.length === 1 ? "" : "s"} ${shown}; pass line to target another occurrence.)`;
+  },
   folderAgents: (/** @type {string} */ file, /** @type {string} */ text) =>
     `This folder's ${file} says (it applies to files under it):\n${text}`,
   /** A change in a folder whose rules the model hadn't seen when it wrote the call: not made, the rules given. */
@@ -591,8 +599,8 @@ rather than repeating the same search.`,
   noFiles: (/** @type {string} */ glob) => `No files match ${glob} (respects .gitignore and files.exclude).`,
   filesCapped: (/** @type {number} */ limit) => `(The first ${limit}; narrow the glob.)`,
   emptyOldText: "old_text is empty; use write_file to replace a whole file.",
-  manyMatches: (/** @type {number} */ count, /** @type {string} */ file, /** @type {number[]} */ lines) =>
-    `old_text appears ${count} times in ${file} (at lines ${lines.join(", ")}); include more surrounding lines to make it unique.`,
+  manyMatches: (/** @type {number} */ count, /** @type {string} */ file, /** @type {(number | string)[]} */ places) =>
+    `old_text appears ${count} times in ${file} (at ${places.length === 1 ? "line" : "lines"} ${places.join(", ")}); include more surrounding lines to make it unique.`,
   notFound: (/** @type {string} */ file, /** @type {number} */ from, /** @type {number} */ to, /** @type {number} */ matched, /** @type {number} */ of) =>
     `old_text wasn't found in ${file}.` + (from > 0
     ? ` Closest lines (${from}-${to}, ${matched}/${of} matched) as they are now—retry edit_file directly from these without re-reading, preserving any existing changes or comments you weren't asked to alter:`
@@ -626,8 +634,10 @@ spaces, and new_text's indentation was changed the same way.`,
   problemsNow: (/** @type {string} */ file, /** @type {string[]} */ lines, /** @type {number} */ more) =>
     `\n\nErrors in ${file} now (it wasn't checked before your change, so some may be older; fix the ones you caused):\n${lines.join("\n")}`
     + (more > 0 ? `\n- and ${more} more` : ""),
-  /** A changed file that VS Code checked and found zero new errors in: explicit confirmation avoids redundant problems calls. */
-  noNewProblems: " No new problems.",
+  /** A changed file that VS Code checked and found zero new errors in: scoped to the checked file so it never implies project-wide validation. */
+  noNewProblems: (/** @type {string} */ file = "") => file ? ` No new problems in ${file}.` : " No new problems in the edited file.",
+  savedUnsaved: " Existing unsaved editor changes were included in the save.",
+  mixedEolNormalized: (/** @type {"CRLF" | "LF"} */ eol) => ` Note: VS Code normalized mixed line endings in this file to ${eol}.`,
   /** A changed file of a kind nothing in VS Code has reported problems in: its silence isn't "no errors". */
   changeNotChecked: (/** @type {string} */ file) => `\n\n(${file} wasn't checked for errors: nothing in VS Code has reported problems in this kind of file.)`,
   /** Once per previewed file per compaction epoch: appended to write_file/edit_file when Live Preview actually opens or refreshes. */
@@ -652,6 +662,7 @@ spaces, and new_text's indentation was changed the same way.`,
     + (copied ? "" : " Anything that imports or links to it by its old path still points there."),
   moveMentions: (/** @type {string} */ name, /** @type {string[]} */ lines) =>
     `These lines mention ${name} and may still use the old path; update the ones that do:\n${lines.join("\n")}`,
+  moveUnchecked: " External references weren't checked.",
   removeNoTrash: (/** @type {string} */ file) =>
     `${file} couldn't be moved to the Recycle Bin, and it's too big to keep a copy of, so it wasn't removed.`,
   removed: (/** @type {string} */ file, /** @type {number | null} */ files) =>

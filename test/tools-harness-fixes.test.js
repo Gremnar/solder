@@ -1,0 +1,638 @@
+// @ts-check
+"use strict";
+// Targeted regression tests for tool truthfulness and harness ergonomics:
+// 02 same-line symbol reference counting, 03 scoped clean edit diagnostics, 04 targeted rename hints & external sibling
+// search, 05 dirty buffer read flag & approved/declined dirty save notes, 06 mixed-EOL closed-file preservation + BOM/Undo
+// and open-tab normalization notice, 07 no workspace fallback spam on semantic LSP references, 08 ambiguous symbols(file, name)
+// multi-occurrence disclosure, 09 target-file inclusion & scope distinction in symbols fallback, 10 multiline literal & regex
+// search across ripgrep + JS worker on LF/CRLF, 11 deduplicated column-grouped overlap errors in edit_file, 12 reversed read_file bounds.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const Module = require("node:module");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const uriOf = (/** @type {string} */ fsPath) => ({ fsPath, scheme: "file", toString: () => "file:" + fsPath.toLowerCase() });
+const LANGUAGES = /** @type {Record<string, string>} */ ({
+  ".ts": "typescript", ".js": "javascript", ".ps1": "powershell", ".md": "markdown", ".txt": "plaintext",
+});
+/** @type {any[]} */
+const docs = [];
+/** @type {any[]} */
+const tabs = [];
+/** @type {Map<string, any[]>} */
+const diagnostics = new Map();
+/** @type {Set<(event: any) => void>} */
+const listeners = new Set();
+const hooks = {
+  /** @type {((full: string) => void) | null} */ onTab: null,
+  /** @type {((full: string) => void) | null} */ onSave: null,
+  /** @type {((id: string, uri: any, pos: any) => any) | null} */ onCommand: null,
+};
+const same = (/** @type {any} */ a, /** @type {string} */ b) => a.fsPath.toLowerCase() === b.toLowerCase();
+
+class Range {
+  /** @param {any} start @param {any} end */
+  constructor(start, end) { this.start = start; this.end = end; }
+}
+class Position {
+  /** @param {number} line @param {number} character */
+  constructor(line, character) { this.line = line; this.character = character; }
+}
+class WorkspaceEdit {
+  constructor() { /** @type {any[]} */ this.ops = []; }
+  replace(/** @type {any} */ uri, /** @type {Range} */ range, /** @type {string} */ text) { this.ops.push({ kind: "replace", uri, range, text }); }
+  createFile(/** @type {any} */ uri, /** @type {any} */ options) { this.ops.push({ kind: "create", uri, options }); }
+}
+
+/** @param {string} full @param {{eol?: number, text?: string, isDirty?: boolean}} [opts] */
+function openDoc(full, opts = {}) {
+  const rawText = opts.text ?? fs.readFileSync(full, "utf8");
+  const eol = opts.eol ?? (rawText.includes("\r\n") ? 2 : 1);
+  // Mirror VS Code's real openTextDocument behavior: normalizes mixed EOLs to `eol` on load.
+  const norm = opts.text !== undefined ? opts.text : rawText.replace(/\r\n|\r|\n/g, eol === 2 ? "\r\n" : "\n");
+  const doc = {
+    uri: uriOf(full),
+    languageId: LANGUAGES[path.extname(full).toLowerCase()] ?? "plaintext",
+    isDirty: !!opts.isDirty,
+    isClosed: false,
+    version: 1,
+    eol,
+    text: norm,
+    get lineCount() { return this.text.split(/\r\n|\n/).length; },
+    getText() { return this.text; },
+    lineAt(/** @type {number} */ i) { return { text: this.text.split(/\r\n|\n/)[i] }; },
+    positionAt(/** @type {number} */ offset) { return offset; },
+    async save() {
+      fs.writeFileSync(full, this.text, "utf8");
+      this.isDirty = false;
+      setTimeout(() => hooks.onSave?.(full), 5);
+      return true;
+    },
+  };
+  docs.push(doc);
+  return doc;
+}
+
+/** @param {string} full @param {string[]} errors */
+function report(full, errors) {
+  diagnostics.set(full.toLowerCase(), errors.map((message, line) => ({ severity: 0, message, source: "ts", range: { start: { line, character: 0 } } })));
+  for (const listener of [...listeners]) listener({ uris: [uriOf(full)] });
+}
+
+const vscodeStub = {
+  Uri: { file: uriOf },
+  Position,
+  Range,
+  WorkspaceEdit,
+  SymbolKind: { Function: 11, Variable: 12, Constant: 13 },
+  FileType: { File: 1, Directory: 2 },
+  EndOfLine: { LF: 1, CRLF: 2 },
+  DiagnosticSeverity: { Error: 0, Warning: 1 },
+  env: { appRoot: "" },
+  RelativePattern: class { constructor(/** @type {string} */ base, /** @type {string} */ pattern) { this.base = base; this.pattern = pattern; } },
+  languages: {
+    onDidChangeDiagnostics: (/** @type {any} */ listener) => { listeners.add(listener); return { dispose() { listeners.delete(listener); } }; },
+    getDiagnostics: (/** @type {any} */ uri) => uri ? (diagnostics.get(uri.fsPath.toLowerCase()) ?? []) : [...diagnostics.entries()].map(([k, v]) => [uriOf(k), v]),
+  },
+  window: {
+    activeTextEditor: undefined,
+    tabGroups: {
+      all: [{ tabs }],
+      close: async (/** @type {any[]} */ list) => { for (const tab of list) { const idx = tabs.indexOf(tab); if (idx >= 0) tabs.splice(idx, 1); } },
+    },
+  },
+  commands: {
+    executeCommand: async (/** @type {string} */ id, /** @type {any} */ uri, /** @type {any} */ pos) => {
+      if (id === "vscode.open") {
+        tabs.push({ input: { uri: uriOf(uri.fsPath) }, isDirty: false });
+        setTimeout(() => hooks.onTab?.(uri.fsPath), 5);
+        return undefined;
+      }
+      if (hooks.onCommand) return hooks.onCommand(id, uri, pos);
+      return [];
+    },
+  },
+  workspace: {
+    textDocuments: docs,
+    getConfiguration: () => ({ get: (/** @type {string} */ _key, /** @type {any} */ fallback) => fallback }),
+    fs: {
+      stat: async (/** @type {any} */ uri) => {
+        let st;
+        try { st = fs.statSync(uri.fsPath); } catch { throw Object.assign(new Error("no file"), { code: "FileNotFound" }); }
+        return { type: st.isDirectory() ? 2 : 1, size: st.size };
+      },
+      writeFile: async (/** @type {any} */ uri, /** @type {Buffer} */ bytes) => fs.writeFileSync(uri.fsPath, bytes),
+      createDirectory: async (/** @type {any} */ uri) => { fs.mkdirSync(uri.fsPath, { recursive: true }); },
+      delete: async (/** @type {any} */ uri) => { fs.rmSync(uri.fsPath, { recursive: true, force: true }); },
+      rename: async (/** @type {any} */ from, /** @type {any} */ to) => { fs.renameSync(from.fsPath, to.fsPath); },
+      copy: async (/** @type {any} */ from, /** @type {any} */ to) => { fs.cpSync(from.fsPath, to.fsPath, { recursive: true }); },
+    },
+    findFiles: async () => [],
+    openTextDocument: async (/** @type {any} */ uri) => docs.find((d) => same(d.uri, uri.fsPath)) ?? openDoc(uri.fsPath),
+    applyEdit: async (/** @type {WorkspaceEdit} */ edit) => {
+      for (const op of edit.ops) {
+        const doc = docs.find((d) => same(d.uri, op.uri.fsPath));
+        if (op.kind === "replace") {
+          doc.text = doc.text.slice(0, op.range.start) + op.text + doc.text.slice(op.range.end);
+          doc.isDirty = true;
+          doc.version++;
+        } else {
+          fs.writeFileSync(op.uri.fsPath, op.options.contents);
+          if (doc) { doc.text = fs.readFileSync(op.uri.fsPath, "utf8"); doc.isDirty = false; }
+        }
+      }
+      return true;
+    },
+  },
+};
+
+const load = /** @type {any} */ (Module)._load;
+/** @type {any} */ (Module)._load = function (/** @type {string} */ request, /** @type {any[]} */ ...rest) {
+  return request === "vscode" ? vscodeStub : load.call(this, request, ...rest);
+};
+
+const { WorkspaceTools } = require("../src/tools.js");
+const { Engine } = require("../src/engine.js");
+const { RESULTS, TEXTS } = require("../src/prompt.js");
+
+const QUICK = { edit: 80, short: 80, problems: 80, cold: 80, unknown: 80, settle: 15 };
+const chat = { id: "c1", messages: [{ role: "user", content: "go" }] };
+
+function workspace(/** @type {string} */ name) {
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), `solder-hf-${name}-`));
+  const ws = path.join(top, "ws");
+  const scratch = path.join(top, "scratch");
+  const outside = path.join(top, "outside");
+  fs.mkdirSync(ws);
+  fs.mkdirSync(scratch);
+  fs.mkdirSync(outside);
+  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(top, ".store") }, subscriptions: [] }), { waits: QUICK });
+  tools.roots = () => [ws];
+  tools.scratchDir = scratch;
+  /** @type {any} */ (tools)._pruned = Date.now();
+  docs.length = 0;
+  tabs.length = 0;
+  diagnostics.clear();
+  hooks.onTab = null;
+  hooks.onSave = null;
+  hooks.onCommand = null;
+  return { top, ws, scratch, outside, tools, done: () => fs.rmSync(top, { recursive: true, force: true }) };
+}
+
+function findRipgrep() {
+  const homes = [path.join(process.env.LOCALAPPDATA || "", "Programs", "Microsoft VS Code"), path.join(process.env.ProgramFiles || "", "Microsoft VS Code")];
+  const exe = process.platform === "win32" ? "rg.exe" : "rg";
+  for (const home of homes) {
+    let entries = [];
+    try { entries = fs.readdirSync(home); } catch { continue; }
+    for (const name of ["", ...entries]) {
+      for (const rel of [
+        path.join("resources", "app", "node_modules.asar.unpacked", "@vscode", "ripgrep-universal", "bin", `${process.platform}-${process.arch}`, exe),
+        path.join("resources", "app", "node_modules.asar.unpacked", "@vscode", "ripgrep", "bin", exe),
+        path.join("resources", "app", "node_modules", "@vscode", "ripgrep", "bin", exe),
+      ]) {
+        const rg = path.join(home, name, rel);
+        if (fs.existsSync(rg)) return rg;
+      }
+    }
+  }
+  return null;
+}
+const RG = findRipgrep();
+const ENGINES = /** @type {[string, string | null][]} */ ([...(RG ? [["ripgrep", RG]] : []), ["no ripgrep", null]]);
+
+/** Helper to create an exact LSP Range { start, end }. */
+const span = (/** @type {number} */ line, /** @type {number} */ startChar, /** @type {number} */ endChar) =>
+  ({ start: { line, character: startChar }, end: { line, character: endChar } });
+
+// ------------------------------------------------------------------ 02 & 07: same-line refs + no workspace spam --
+
+test("02 & 07: same-line references count exact declaration/uses without collapsing lines or appending workspace text noise", async () => {
+  const { ws, tools, done } = workspace("refs-same-line");
+  try {
+    /** @type {any} */ (tools)._rg = null;
+    const countPath = path.join(ws, "count.ts");
+    const countSrc = [
+      "function twice(n: number) { return n + n; }",
+      "const chosen = twice(twice(1)); const out = chosen;",
+      "// comment mentioning n chosen twice and 'twice'",
+    ].join("\n") + "\n";
+    fs.writeFileSync(countPath, countSrc);
+    // Unrelated workspace file full of lookalike occurrences (`n`, `chosen`, `twice`, PowerShell `` `n ``).
+    fs.writeFileSync(path.join(ws, "unrelated.ps1"), Array.from({ length: 40 }, () => 'Write-Output "line`n" # n chosen twice').join("\n") + "\n");
+
+    const countUri = uriOf(countPath);
+    const signal = AbortSignal.timeout(10_000);
+
+    // `n`: 1 declaration (col 15..16) + 2 references (col 35..36, col 39..40) on line 1 (plus duplicate entry to test dedup).
+    const nHits = [
+      { uri: countUri, range: span(0, 15, 16) },
+      { uri: countUri, range: span(0, 15, 16) }, // duplicate exact range
+      { uri: countUri, range: span(0, 35, 36) },
+      { uri: countUri, range: span(0, 39, 40) },
+    ];
+    const nDefs = [{ uri: countUri, range: span(0, 15, 16) }];
+    const nRes = await tools.references("n", nHits, signal, nDefs);
+    assert.match(nRes.output, /^n — 3 locations in 1 file \(1 declaration, 2 references\):/);
+    assert.match(nRes.output, /count\.ts:1 \[declaration col 16; 2 references cols 36, 40\]: function twice\(n: number\) \{ return n \+ n; \}/);
+    assert.ok(!nRes.output.includes("unrelated.ps1"), "07: semantic LSP success does not append unrelated workspace text matches");
+
+    // `chosen`: 1 declaration + 1 reference on line 2.
+    const chosenHits = [
+      { uri: countUri, range: span(1, 6, 12) },
+      { uri: countUri, range: span(1, 44, 50) },
+    ];
+    const chosenDefs = [{ uri: countUri, range: span(1, 6, 12) }];
+    const chosenRes = await tools.references("chosen", chosenHits, signal, chosenDefs);
+    assert.match(chosenRes.output, /^chosen — 2 locations in 1 file \(1 declaration, 1 reference\):/);
+    assert.match(chosenRes.output, /count\.ts:2 \[declaration col 7; reference col 45\]:/);
+    assert.ok(!chosenRes.output.includes("unrelated.ps1"));
+
+    // `twice`: 1 declaration on line 1 + 2 references on line 2 (comment/string on line 3 excluded by LSP).
+    const twiceHits = [
+      { uri: countUri, range: span(0, 9, 14) },
+      { uri: countUri, range: span(1, 15, 20) },
+      { uri: countUri, range: span(1, 21, 26) },
+    ];
+    const twiceDefs = [{ uri: countUri, range: span(0, 9, 14) }];
+    const twiceRes = await tools.references("twice", twiceHits, signal, twiceDefs);
+    assert.match(twiceRes.output, /^twice — 3 locations in 1 file \(1 declaration, 2 references\):/);
+    assert.match(twiceRes.output, /count\.ts:1 \[declaration\]:/);
+    assert.match(twiceRes.output, /count\.ts:2 \[2 references cols 16, 22\]:/);
+    assert.ok(!twiceRes.output.includes("comment mentioning"), "comments/strings excluded");
+    assert.ok(!twiceRes.output.includes("unrelated.ps1"));
+  } finally { done(); }
+});
+
+// ------------------------------------------------------------------ 03: scoped edit diagnostics --
+
+test("03: clean edit diagnostics explicitly scope to the edited file rather than implying workspace-wide validation", async () => {
+  const { ws, tools, done } = workspace("scoped-diag");
+  try {
+    const basePath = path.join(ws, "base.ts");
+    const clientPath = path.join(ws, "client.ts");
+    fs.writeFileSync(basePath, "export const x: number = 1;\n");
+    fs.writeFileSync(clientPath, "import { x } from './base';\nexport const y: number = x;\n");
+    tabs.push({ input: { uri: uriOf(basePath) }, isDirty: false });
+    // Even if client.ts has an error elsewhere in the workspace, editing base.ts reports clean scope for base.ts ONLY.
+    report(clientPath, ["Type '2' is not assignable to type 'string'."]);
+    hooks.onSave = (full) => { if (full === basePath) report(full, []); };
+    const edited = await tools.editFile({ path: "base.ts", old_text: "x: number = 1", new_text: "x: 2 = 2" }, chat);
+    assert.ok(edited.output.endsWith(" No new problems in base.ts."), edited.output);
+    assert.ok(!edited.output.endsWith(" No new problems."), "never reports unscoped 'No new problems.'");
+
+    // Errors in the checked file itself are still reported as before.
+    hooks.onSave = (full) => { if (full === basePath) report(full, ["Cannot find name 'broken'."]); };
+    const bad = await tools.editFile({ path: "base.ts", old_text: "x: 2 = 2", new_text: "x: 2 = broken" }, chat);
+    assert.match(bad.output, /New problems in base\.ts now:/);
+    assert.match(bad.output, /Cannot find name 'broken'/);
+  } finally { done(); }
+});
+
+// ------------------------------------------------------------------ 04: targeted rename hints --
+
+test("04: move_item uses full filename / path-qualified module stems and scopes external/scratch hints to parent dir only", async () => {
+  const { ws, scratch, outside, tools, done } = workspace("rename-hints");
+  try {
+    /** @type {any} */ (tools)._rg = null;
+    // Noisy workspace full of generic "move" identifiers and prose.
+    fs.writeFileSync(path.join(ws, "script.ps1"), "Move-Item a b\n# move files around\n");
+    fs.writeFileSync(path.join(ws, "helper.py"), "import shutil\nshutil.move('a', 'b')\n");
+    fs.writeFileSync(path.join(ws, "doc.txt"), "Remember to move things carefully.\nSee ./move.txt for details.\n");
+
+    // 1. Scratch rename move.txt -> moved.txt must NOT spray workspace Move-Item / shutil.move / doc.txt!
+    const scratchMove = path.join(scratch, "move.txt");
+    fs.writeFileSync(scratchMove, "scratch content\n");
+    const scratchRes = await tools.moveItem({ from: scratchMove, to: path.join(scratch, "moved.txt") }, chat);
+    assert.ok(!scratchRes.output.includes("Move-Item") && !scratchRes.output.includes("shutil.move") && !scratchRes.output.includes("doc.txt"),
+      `scratch rename must not spray workspace: ${scratchRes.output}`);
+
+    // 2. External/scratch rename solderRef924.txt -> renamed924.txt finds sibling refs.txt's ./solderRef924.txt!
+    const extSrc = path.join(outside, "solderRef924.txt");
+    fs.writeFileSync(extSrc, "hello\n");
+    fs.writeFileSync(path.join(outside, "refs.txt"), "Read ./solderRef924.txt before starting.\n");
+    fs.mkdirSync(path.join(outside, "nested"));
+    fs.writeFileSync(path.join(outside, "nested", "deep.txt"), "solderRef924.txt deep\n");
+    const extRes = await tools.moveItem({ from: extSrc, to: path.join(outside, "renamed924.txt") }, chat);
+    assert.match(extRes.output, /These lines mention solderRef924\.txt/);
+    assert.match(extRes.output, /refs\.txt:1:Read \.\/solderRef924\.txt/);
+    assert.ok(!extRes.output.includes("deep.txt"), "external sibling scan stays bounded to parent directory");
+    assert.ok(!extRes.output.includes("Move-Item"), "never sprays workspace");
+
+    // 3. Workspace rename move.txt -> moved.txt matches exact move.txt in doc.txt, NOT Move-Item / shutil.move / prose!
+    fs.writeFileSync(path.join(ws, "move.txt"), "ws content\n");
+    const wsRes = await tools.moveItem({ from: "move.txt", to: "moved.txt" }, chat);
+    assert.match(wsRes.output, /doc\.txt:2:See \.\/move\.txt/);
+    assert.ok(!wsRes.output.includes("script.ps1"), "ignores Move-Item and prose");
+    assert.ok(!wsRes.output.includes("helper.py"), "ignores shutil.move");
+    assert.ok(!wsRes.output.includes("doc.txt:1:"), "ignores prose 'move' without .txt");
+
+    // 4. Unsearchable external folder reports that external references weren't checked.
+    const ext2 = path.join(outside, "lonely.txt");
+    fs.writeFileSync(ext2, "x\n");
+    const origSibling = tools.siblingMentions.bind(tools);
+    tools.siblingMentions = async () => ({ checked: false, lines: [] });
+    const unchecked = await tools.moveItem({ from: ext2, to: path.join(outside, "lonely2.txt") }, chat);
+    tools.siblingMentions = origSibling;
+    assert.ok(unchecked.output.includes(RESULTS.moveUnchecked), unchecked.output);
+  } finally { done(); }
+});
+
+// ------------------------------------------------------------------ 05: dirty editor read + approved/declined save --
+
+test("05: read_file flags dirty buffer; edit_file/write_file note unsaved save after Allow and leave buffer+disk intact on Decline", async () => {
+  const { ws, tools, done } = workspace("dirty-ux");
+  try {
+    const filePath = path.join(ws, "draft.txt");
+    fs.writeFileSync(filePath, "saved on disk\nline two\n");
+
+    // Clean read has no unsaved warning.
+    const cleanRead = await tools.readFile({ path: "draft.txt" }, chat);
+    assert.ok(!cleanRead.output.includes(RESULTS.readUnsaved), cleanRead.output);
+    assert.ok(!cleanRead.summary.includes("unsaved"), cleanRead.summary);
+
+    // Dirty open document: read_file flags unsaved state clearly.
+    const doc = openDoc(filePath, { text: "unsaved editor edit\nline two\n", isDirty: true });
+    const dirtyRead = await tools.readFile({ path: "draft.txt" }, chat);
+    assert.ok(dirtyRead.output.startsWith(RESULTS.readUnsaved + "\n"), dirtyRead.output);
+    assert.ok(dirtyRead.output.includes("unsaved editor edit"), dirtyRead.output);
+    assert.match(dirtyRead.summary, /· unsaved$/);
+
+    // Engine approval flow: Decline leaves both dirty editor buffer and disk untouched; Allow saves and reports unsaved inclusion.
+    const runViaEngine = async (/** @type {"decline" | "allow"} */ decision, /** @type {"edit_file" | "write_file"} */ toolName, /** @type {any} */ args) => {
+      let askedReason = "";
+      let turn = 0;
+      const client = {
+        reply: async () => turn++ === 0
+          ? { content: "", finishReason: "tool_calls", calls: [{ id: "c1", name: toolName, arguments: JSON.stringify(args) }], usage: { prompt_tokens: 10, completion_tokens: 5 } }
+          : { content: "Done.", finishReason: "stop", calls: [], usage: { prompt_tokens: 20, completion_tokens: 5 } },
+      };
+      const host = {
+        systemPrompt: async () => "SYSTEM",
+        needsApproval: (/** @type {string} */ n, /** @type {any} */ a) => tools.needsApproval(n, a),
+        approvalStamp: (/** @type {string} */ n, /** @type {any} */ a) => tools.approvalStamp(n, a),
+        runTool: (/** @type {string} */ n, /** @type {any} */ a, /** @type {any} */ c) => tools.run(n, a, c),
+        save: async () => {},
+      };
+      const engine = new Engine({
+        client: /** @type {any} */ (client),
+        host: /** @type {any} */ (host),
+        retryDelays: [0, 0],
+        settings: () => /** @type {any} */ ({ model: "model-a", compactAt: 100_000, maxRounds: 5, readOnly: false }),
+        onEvent: (/** @type {any} */ ev) => {
+          if (ev.type === "approval") {
+            askedReason = ev.reason;
+            setImmediate(() => engine.decide(ev.id, { decision }));
+          }
+        },
+      });
+      const c = Engine.newChat();
+      await engine.ask(c, "update draft");
+      const toolMsg = c.messages.find((m) => m.role === "tool");
+      return { askedReason, toolContent: String(toolMsg?.content || "") };
+    };
+
+    // Decline edit_file: both dirty buffer and disk remain untouched!
+    const declined = await runViaEngine("decline", "edit_file", { path: "draft.txt", old_text: "line two", new_text: "LINE TWO" });
+    assert.match(declined.askedReason, /unsaved changes/i);
+    assert.equal(declined.toolContent, TEXTS.declined);
+    assert.equal(doc.isDirty, true, "dirty buffer remains dirty after decline");
+    assert.equal(doc.getText(), "unsaved editor edit\nline two\n", "dirty buffer unchanged after decline");
+    assert.equal(fs.readFileSync(filePath, "utf8"), "saved on disk\nline two\n", "disk unchanged after decline");
+
+    // Allow edit_file: saves both existing unsaved changes and the edit, and tells the agent!
+    const allowedEdit = await runViaEngine("allow", "edit_file", { path: "draft.txt", old_text: "line two", new_text: "LINE TWO" });
+    assert.match(allowedEdit.askedReason, /unsaved changes/i);
+    assert.ok(allowedEdit.toolContent.includes(RESULTS.savedUnsaved), allowedEdit.toolContent);
+    assert.equal(doc.isDirty, false);
+    assert.equal(fs.readFileSync(filePath, "utf8"), "unsaved editor edit\nLINE TWO\n");
+
+    // Dirty again -> Allow write_file also notes that existing unsaved editor changes were included in the save.
+    doc.text = "another unsaved edit\n";
+    doc.isDirty = true;
+    const allowedWrite = await runViaEngine("allow", "write_file", { path: "draft.txt", content: "full replacement\n" });
+    assert.match(allowedWrite.askedReason, /unsaved changes/i);
+    assert.ok(allowedWrite.toolContent.includes(RESULTS.savedUnsaved), allowedWrite.toolContent);
+    assert.equal(fs.readFileSync(filePath, "utf8"), "full replacement\n");
+  } finally { done(); }
+});
+
+// ------------------------------------------------------------------ 06: mixed line endings --
+
+test("06: closed mixed-EOL edit preserves unrelated line endings, BOM, Undo and conflict checks; open mixed-EOL tab warns on normalization", async () => {
+  const { ws, tools, done } = workspace("mixed-eol");
+  try {
+    // 1. Plain UTF-8 closed file with mixed CRLF and LF: unrelated two\n stays LF byte-for-byte.
+    const mixedPath = path.join(ws, "mixed.txt");
+    const orig = "one\r\ntwo\nthree\r\nfour";
+    fs.writeFileSync(mixedPath, orig, "utf8");
+    const res = await tools.editFile({ path: "mixed.txt", old_text: "four", new_text: "FOUR" }, chat);
+    assert.equal(fs.readFileSync(mixedPath, "utf8"), "one\r\ntwo\nthree\r\nFOUR", "unrelated two\\n preserved byte-for-byte");
+    assert.ok(!res.output.includes("normalized mixed line endings"), res.output);
+    // Undo restores exact original bytes!
+    await tools.undo(res.change);
+    assert.equal(fs.readFileSync(mixedPath, "utf8"), orig, "Undo restores exact mixed-EOL bytes");
+
+    // 2. replace_all on closed mixed-EOL file preserves unrelated mixed EOLs between matches.
+    const allPath = path.join(ws, "mixed-all.txt");
+    fs.writeFileSync(allPath, "aa\r\ntwo\nthree\r\naa", "utf8");
+    await tools.editFile({ path: "mixed-all.txt", old_text: "aa", new_text: "BB", replace_all: true }, chat);
+    assert.equal(fs.readFileSync(allPath, "utf8"), "BB\r\ntwo\nthree\r\nBB");
+
+    // 3. UTF-8 BOM and UTF-16LE BOM closed mixed-EOL files preserve BOM + exact mixed EOLs + Undo.
+    const bom8Path = path.join(ws, "bom8.txt");
+    const bom8Orig = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("one\r\ntwo\nfour", "utf8")]);
+    fs.writeFileSync(bom8Path, bom8Orig);
+    const bom8Edit = await tools.editFile({ path: "bom8.txt", old_text: "four", new_text: "FOUR" }, chat);
+    const bom8Expected = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("one\r\ntwo\nFOUR", "utf8")]);
+    assert.ok(fs.readFileSync(bom8Path).equals(bom8Expected), "UTF-8 BOM + mixed EOLs preserved");
+    await tools.undo(bom8Edit.change);
+    assert.ok(fs.readFileSync(bom8Path).equals(bom8Orig), "UTF-8 BOM + mixed EOLs restored by Undo");
+
+    const bom16Path = path.join(ws, "bom16.txt");
+    const bom16Orig = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("one\r\ntwo\nfour", "utf16le")]);
+    fs.writeFileSync(bom16Path, bom16Orig);
+    const bom16Edit = await tools.editFile({ path: "bom16.txt", old_text: "four", new_text: "FOUR" }, chat);
+    const bom16Expected = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("one\r\ntwo\nFOUR", "utf16le")]);
+    assert.ok(fs.readFileSync(bom16Path).equals(bom16Expected), "UTF-16LE BOM + mixed EOLs preserved");
+    await tools.undo(bom16Edit.change);
+    assert.ok(fs.readFileSync(bom16Path).equals(bom16Orig), "UTF-16LE BOM + mixed EOLs restored by Undo");
+
+    // 3b. Conflict check: external modification before commit aborts closed mixed-EOL edit cleanly without clobbering.
+    const conflictPath = path.join(ws, "conflict.txt");
+    fs.writeFileSync(conflictPath, "one\r\ntwo\nfour", "utf8");
+    const origBackup = tools.backup.bind(tools);
+    tools.backup = async (/** @type {any} */ ch, /** @type {any} */ f, /** @type {string} */ t) => {
+      const b = await origBackup(ch, f, t);
+      fs.writeFileSync(conflictPath, "external\r\nchange\n", "utf8");
+      return b;
+    };
+    const conflictRes = await tools.run("edit_file", { path: "conflict.txt", old_text: "four", new_text: "FOUR" }, /** @type {any} */ ({ chat, signal: AbortSignal.timeout(10_000) }));
+    tools.backup = origBackup;
+    assert.equal(conflictRes.failed, true);
+    assert.equal(fs.readFileSync(conflictPath, "utf8"), "external\r\nchange\n", "concurrent external edit is preserved");
+
+    // 4. Open VS Code TextDocument backed by mixed-EOL disk file: warns explicitly when VS Code normalizes to CRLF.
+    const openMixedPath = path.join(ws, "open-mixed.txt");
+    fs.writeFileSync(openMixedPath, "one\r\ntwo\nthree\r\nfour", "utf8");
+    openDoc(openMixedPath, { eol: 2 }); // VS Code loads with CRLF
+    const openEdit = await tools.editFile({ path: "open-mixed.txt", old_text: "four", new_text: "FOUR" }, chat);
+    assert.ok(openEdit.output.includes(RESULTS.mixedEolNormalized("CRLF")), openEdit.output);
+    assert.equal(fs.readFileSync(openMixedPath, "utf8"), "one\r\ntwo\r\nthree\r\nFOUR");
+  } finally { done(); }
+});
+
+// ------------------------------------------------------------------ 08 & 09: ambiguous symbols + external fallback --
+
+test("08 & 09: ambiguous symbols(file, name) discloses other occurrences; external fallback checks target file and names scope", async () => {
+  const { outside, tools, done } = workspace("symbols-ambig-fallback");
+  try {
+    /** @type {any} */ (tools)._rg = null;
+    const basePath = path.join(outside, "base.ts");
+    const clientPath = path.join(outside, "client.ts");
+    fs.writeFileSync(basePath, "export function countStars(n: number) { return n; }\n");
+    fs.writeFileSync(clientPath, [
+      "import { countStars } from './base';",
+      "// countStars comment on line 2",
+      "const label = 'countStars';",
+      "const a = countStars(1);",
+      "function countStars() { return 0; }",
+    ].join("\n") + "\n");
+    tools.attached.add(path.resolve(basePath).toLowerCase());
+    tools.attached.add(path.resolve(clientPath).toLowerCase());
+
+    const signal = AbortSignal.timeout(10_000);
+    hooks.onCommand = (id, uri, pos) => {
+      if (id === "vscode.executeDocumentSymbolProvider" && same(uri, clientPath)) {
+        return [{ name: "countStars", kind: 11, range: span(4, 0, 35), selectionRange: span(4, 9, 19), children: [] }];
+      }
+      if (id === "vscode.executeDefinitionProvider" && same(uri, clientPath)) {
+        if (pos.line === 4) return [{ uri: uriOf(clientPath), range: span(4, 9, 19) }];
+        if (pos.line === 0) return [{ uri: uriOf(basePath), range: span(0, 16, 26) }];
+        // Line 2 (comment) / line 3 (string): no semantic definition.
+        return [];
+      }
+      if (id === "vscode.executeReferenceProvider" && same(uri, clientPath)) {
+        if (pos.line === 4) return [{ uri: uriOf(clientPath), range: span(4, 9, 19) }];
+        return [];
+      }
+      return [];
+    };
+
+    // 08a: symbols(client.ts, countStars) without `line` picks line 5 AND discloses lines 1, 2, 3, 4.
+    const ambigDef = await tools.symbols({ path: clientPath, name: "countStars" }, signal);
+    assert.match(ambigDef.output, /Looked up countStars at .*client\.ts:5\./);
+    assert.match(ambigDef.output, /also appears on lines 1, 2, 3, 4; pass line to target another occurrence/);
+
+    // 08b: symbols(client.ts, countStars, find: "references") without `line` discloses lines not in found (1, 2, 3, 4).
+    const ambigRef = await tools.symbols({ path: clientPath, name: "countStars", find: "references" }, signal);
+    assert.match(ambigRef.output, /Looked up countStars at .*client\.ts:5\./);
+    assert.match(ambigRef.output, /also appears on lines 1, 2, 3, 4; pass line to target another occurrence/);
+
+    // 08c: explicit `line: 1` resolves to base.ts:1 with NO ambiguity note.
+    const explicitDef = await tools.symbols({ path: clientPath, name: "countStars", line: 1 }, signal);
+    assert.match(explicitDef.output, /base\.ts 1–1:/);
+    assert.ok(!explicitDef.output.includes("also appears on"), explicitDef.output);
+
+    // 09a: semantic definition on line 2 (comment) returns [] -> fallback includes external client.ts itself!
+    const commentDef = await tools.symbols({ path: clientPath, name: "countStars", line: 2 }, signal);
+    assert.ok(!commentDef.output.includes("no whole-word text matches"), commentDef.output);
+    assert.match(commentDef.output, /Whole-word text matches in .*client\.ts instead/);
+    assert.match(commentDef.output, /client\.ts:1:import \{ countStars \}/);
+    assert.match(commentDef.output, /use search to check elsewhere/i);
+
+    // 09b: genuinely absent name in external file names the scope searched cleanly (via textFallback directly).
+    const doc = await vscodeStub.workspace.openTextDocument(uriOf(clientPath));
+    const none = await tools.textFallback("nonexistentSymbol", "definition", signal, { file: tools.resolve(clientPath), document: doc });
+    assert.match(none.output, /no whole-word text matches were found in .*client\.ts\. Use search to check other files\./);
+  } finally { done(); }
+});
+
+// ------------------------------------------------------------------ 10: multiline search (rg + JS worker, LF + CRLF) --
+
+for (const [label, rgPath] of ENGINES) {
+  test(`10: multiline literal and regex search match LF and CRLF identically (${label})`, async () => {
+    const { ws, tools, done } = workspace(`multiline-${label.replace(/\s+/g, "-")}`);
+    try {
+      /** @type {any} */ (tools)._rg = rgPath;
+      fs.mkdirSync(path.join(ws, "sub"));
+      fs.writeFileSync(path.join(ws, "sub", "lf.txt"), "top\nalpha\ncafé\nmid\nalpha\ncafé\nbottom\n");
+      fs.writeFileSync(path.join(ws, "sub", "crlf.txt"), "top\r\nalpha\r\ncafé\r\nmid\r\nalpha\r\ncafé\r\nbottom\r\n");
+      const signal = AbortSignal.timeout(15_000);
+
+      // 1. Literal multiline (regex: false) with real newline matches BOTH LF and CRLF with exact 1-based line numbers.
+      const lit = await tools.run("search", { query: "alpha\ncafé", regex: false, path: "sub" }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(lit.failed, undefined, lit.output);
+      assert.deepEqual(lit.output.split("\n").sort(), [
+        "sub/crlf.txt:2:alpha", "sub/crlf.txt:3:café", "sub/crlf.txt:5:alpha", "sub/crlf.txt:6:café",
+        "sub/lf.txt:2:alpha", "sub/lf.txt:3:café", "sub/lf.txt:5:alpha", "sub/lf.txt:6:café",
+      ]);
+
+      // 2. Literal multiline with files_only: true returns exact match counts per file.
+      const litFiles = await tools.run("search", { query: "alpha\ncafé", regex: false, path: "sub", files_only: true }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(litFiles.output, "sub/crlf.txt (2)\nsub/lf.txt (2)");
+
+      // 3. Literal multiline with context_lines: 1 shows merged numbered context cleanly.
+      const litCtx = await tools.run("search", { query: "alpha\ncafé", regex: false, path: "sub/crlf.txt", context_lines: 1 }, /** @type {any} */ ({ chat, signal }));
+      assert.match(litCtx.output, /sub\/crlf\.txt \(lines 1–7\):/);
+      assert.match(litCtx.output, /2\talpha\n3\tcafé/);
+
+      // 4. Regex multiline alpha\r?\ncafé and ^alpha\r?\ncafé$ match BOTH LF and CRLF.
+      for (const query of ["alpha\\r?\\ncafé", "^alpha\\r?\\ncafé$"]) {
+        const rx = await tools.run("search", { query, regex: true, path: "sub" }, /** @type {any} */ ({ chat, signal }));
+        assert.equal(rx.failed, undefined, `${query}: ${rx.output}`);
+        assert.deepEqual(rx.output.split("\n").sort(), [
+          "sub/crlf.txt:2:alpha", "sub/crlf.txt:3:café", "sub/crlf.txt:5:alpha", "sub/crlf.txt:6:café",
+          "sub/lf.txt:2:alpha", "sub/lf.txt:3:café", "sub/lf.txt:5:alpha", "sub/lf.txt:6:café",
+        ], query);
+      }
+
+      // 5. Mandatory CR multiline regex matches ONLY CRLF.
+      const crOnly = await tools.run("search", { query: "alpha\\r\\ncafé", regex: true, path: "sub", files_only: true }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(crOnly.output, "sub/crlf.txt (2)");
+    } finally { done(); }
+  });
+}
+
+// ------------------------------------------------------------------ 11: overlapping matches in edit_file --
+
+test("11: overlapping same-line matches in edit_file group into one context excerpt with 1-based column numbers", async () => {
+  const { ws, tools, done } = workspace("overlap-edit");
+  try {
+    const filePath = path.join(ws, "a.txt");
+    fs.writeFileSync(filePath, "aaa\nsecond\n");
+    const res = await tools.run("edit_file", { path: "a.txt", old_text: "aa", new_text: "b" }, /** @type {any} */ ({ chat, signal: AbortSignal.timeout(10_000) }));
+    assert.equal(res.failed, true);
+    assert.equal(fs.readFileSync(filePath, "utf8"), "aaa\nsecond\n", "file left untouched");
+    assert.match(res.output, /old_text appears 2 times in a\.txt \(at line 1 \(columns 1, 2\)\);/);
+    assert.equal((res.output.match(/1\taaa/g) || []).length, 1, `context block must not be duplicated:\n${res.output}`);
+    assert.ok(!res.output.includes("\n…\n"), "no separator between duplicate excerpts");
+  } finally { done(); }
+});
+
+// ------------------------------------------------------------------ 12: reversed read_file bounds --
+
+test("12: read_file rejects reversed bounds (end_line < start_line) before clamping while preserving EOF clipping", async () => {
+  const { ws, tools, done } = workspace("read-bounds");
+  try {
+    const filePath = path.join(ws, "client.ts");
+    fs.writeFileSync(filePath, "line1\nline2\nline3\nline4\nline5\n");
+    const signal = AbortSignal.timeout(10_000);
+
+    const rev1 = await tools.run("read_file", { path: "client.ts", start_line: 4, end_line: 2 }, /** @type {any} */ ({ chat, signal }));
+    assert.equal(rev1.failed, true);
+    assert.match(rev1.output, /Invalid line range: end_line \(2\) is less than start_line \(4\)\./);
+
+    const rev2 = await tools.run("read_file", { path: "client.ts", start_line: 2100, end_line: 2099 }, /** @type {any} */ ({ chat, signal }));
+    assert.equal(rev2.failed, true);
+    assert.match(rev2.output, /Invalid line range: end_line \(2099\) is less than start_line \(2100\)\./);
+
+    // Valid EOF clipping when start_line <= end_line and end_line > lineCount stays preserved.
+    const eof = await tools.run("read_file", { path: "client.ts", start_line: 3, end_line: 999 }, /** @type {any} */ ({ chat, signal }));
+    assert.equal(eof.failed, undefined, eof.output);
+    assert.match(eof.output, /\(lines 3–6 of 6;/);
+    assert.match(eof.output, /3\tline3\n4\tline4\n5\tline5/);
+  } finally { done(); }
+});

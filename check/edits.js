@@ -174,7 +174,7 @@ async function main() {
   const s1 = await run({ old_text: "    let sum = 0;", new_text: "    let sum = start;" }, { group: "g2", more: true });
   const s2 = await run({ old_text: "export function total(items: number[]): number {", new_text: "export function total(items: number[], start = 0): number {" }, { group: "g2", more: false });
   log("C2:", s1.output, "|", s2.output, `(${Date.now() - began} ms)`);
-  check("C2: a break the later edit fixes is never reported (clean confirmation only)", !/New problems|Errors in|\bstart\b/.test(s1.output + s2.output) && s2.output.endsWith(" No new problems."), s1.output + " | " + s2.output);
+  check("C2: a break the later edit fixes is never reported (clean confirmation only)", !/New problems|Errors in|\bstart\b/.test(s1.output + s2.output) && s2.output.endsWith(" No new problems in calc.ts."), s1.output + " | " + s2.output);
   // A waiting check whose later edit failed: settled.
   fs.writeFileSync(file, start);
   await new Promise((res) => setTimeout(res, 1500));
@@ -203,7 +203,7 @@ async function main() {
   check("D: neither edit waited for its own check or reported anything", d1.output.split("\n").length === 1 && d2.output.split("\n").length === 1 && waited < 2000, `${waited} ms`);
   const dCalc = both.find((b) => b.path === "calc.ts");
   const dTax = both.find((b) => b.path === "tax.ts");
-  check("D: the files are checked together at the end: clean file confirmed, error found in its file", both.length === 2 && dCalc?.text === " No new problems." && dCalc?.summary === "" && !!dTax && /nope/.test(dTax.text), JSON.stringify(both));
+  check("D: the files are checked together at the end: clean file confirmed, error found in its file", both.length === 2 && dCalc?.text === " No new problems in calc.ts." && dCalc?.summary === "" && !!dTax && /nope/.test(dTax.text), JSON.stringify(both));
   check("D: ... and the break the second edit fixed (a missing argument) isn't reported", !/Expected 2 arguments/.test(JSON.stringify(both)), JSON.stringify(both));
 
   // Tabs, told apart by file. Which ones a problems check opened is told from the tabs at settlement (checkChanged's

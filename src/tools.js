@@ -1261,6 +1261,7 @@ class WorkspaceTools {
     if (ctx.readHomes && this.needsApproval("read_file", args, false, file) !== (ctx.reason ?? null)) {
       return { failed: true, output: TEXTS.targetChanged, summary: "Target changed" };
     }
+    checkReadRange(args);
     // Not there, and the workspace has just one file of that name: that one is read, and the result says so.
     const hits = { done: false, found: /** @type {string[]} */ ([]), stat: /** @type {import("vscode").FileStat|undefined} */ (undefined) };
     // Finish the group's synchronous admissions first so peers can start their stats together.
@@ -1489,10 +1490,14 @@ class WorkspaceTools {
     }
     // Revalidate the file and pinned folders once after async I/O before returning bytes or rules.
     await this.checkRead(file, ctx, signal);
+    checkReadRange(args);
+    const isDirty = !office && !sqlite && Boolean(/** @type {any} */ (document).isDirty);
+    const dirtyHead = isDirty ? RESULTS.readUnsaved + "\n" : "";
     const total = document.lineCount;
-    if (args.start_line > total) return { output: RESULTS.pastEnd(file.shown, total), summary: `Read ${file.shown} · past the end` };
+    if (args.start_line > total) return { output: dirtyHead + RESULTS.pastEnd(file.shown, total), summary: `Read ${file.shown} · past the end${isDirty ? " · unsaved" : ""}` };
     const start = Math.max(1, Math.min(args.start_line || 1, total));
-    let end = Math.min(total, args.end_line || start + MAX_READ_LINES - 1, start + MAX_READ_LINES - 1);
+    const endArg = args.end_line !== undefined && args.end_line !== null ? Number(args.end_line) : 0;
+    let end = Math.min(total, endArg > 0 ? endArg : start + MAX_READ_LINES - 1, start + MAX_READ_LINES - 1);
     /** One to three lines asked for: long ones shown whole (up to the output cap). */
     const narrow = !!args.start_line && !!args.end_line && end - start <= NARROW_READ_LINES - 1;
     if (end < start) end = start;
@@ -1540,9 +1545,9 @@ class WorkspaceTools {
       size += text.length + 1;
     }
     const partial = start > 1 || end < total;
-    let output = (partial ? RESULTS.readPart(start, end, total) + "\n" : "") + lines.join("\n");
+    let output = dirtyHead + (partial ? RESULTS.readPart(start, end, total) + "\n" : "") + lines.join("\n");
     const text = document.getText();
-    if (!text.length) output = RESULTS.readEmpty;
+    if (!text.length) output = dirtyHead + RESULTS.readEmpty;
     // A folder's AGENTS.md rides along as `keep` (or deferred to Engine._batch for parallel reads so peers never stall).
     let agents = "";
     /** @type {{key: string, file: string, shown: string, text: string}[] | undefined} */
@@ -1558,7 +1563,7 @@ class WorkspaceTools {
     if (signal?.aborted) throw new ToolError(RESULTS.stopped);
     if (!office && !sqlite) this.observeRead?.(file.full, file.shown, start, text, output);
     return { output, observed: { path: file.shown, start, end, total, partial, clipped,
-      extracted: office || sqlite }, summary: `Read ${file.shown}` + (partial ? ` · lines ${start}–${end} of ${total}` : ` · ${total} lines`),
+      extracted: office || sqlite }, summary: `Read ${file.shown}` + (partial ? ` · lines ${start}–${end} of ${total}` : ` · ${total} lines`) + (isDirty ? " · unsaved" : ""),
       ...(agents ? { keep: agents } : {}),
       ...(pendingRules ? { pendingRules } : {}),
       ...(selfRuleKey ? { selfRuleKey } : {}) };
@@ -1978,19 +1983,34 @@ class WorkspaceTools {
       const elsewhere = await this.symbols({ name, find }, signal);
       return { ...elsewhere, output: RESULTS.notInFile(name, file.shown) + "\n\n" + elsewhere.output };
     }
+    const checkAmbiguous = !fromIndex && !args.line;
+    const usedLine = position.line + 1;
+    const allMatchLines = checkAmbiguous ? matchingLinesOf(document, name) : [];
+    const origin = { file, document };
     if (find === "definition") {
       const found = locations(await deadline(vscode.commands.executeCommand("vscode.executeDefinitionProvider", document.uri, position), LOOKUP_MS, signal));
-      if (!found.length) return this.textFallback(name, find, signal);
-      return this.definitions(name, found, document, signal);
+      if (!found.length) return this.textFallback(name, find, signal, origin);
+      const defs = await this.definitions(name, found, document, signal);
+      const otherLines = checkAmbiguous ? allMatchLines.filter((l) => l !== usedLine) : [];
+      return otherLines.length
+        ? { ...defs, output: defs.output + "\n\n" + RESULTS.otherOccurrences(name, file.shown, usedLine, otherLines) }
+        : defs;
     }
     const [rawRefs, rawDefs] = await Promise.all([
       deadline(vscode.commands.executeCommand("vscode.executeReferenceProvider", document.uri, position), LOOKUP_MS, signal),
       deadline(vscode.commands.executeCommand("vscode.executeDefinitionProvider", document.uri, position), LOOKUP_MS, signal).catch(() => []),
     ]);
     const found = locations(rawRefs);
-    if (!found.length) return this.textFallback(name, find, signal);
+    if (!found.length) return this.textFallback(name, find, signal, origin);
     const uses = await this.references(name, found, signal, locations(rawDefs, true), document);
-    return others.length ? { ...uses, observed: { ...uses.observed, clipped: otherDefinitionsClipped || uses.observed.clipped }, output: uses.output + "\n\n" + RESULTS.alsoDefined(name, others) } : uses;
+    const notes = [];
+    if (checkAmbiguous) {
+      const inFound = new Set(found.filter((p) => sameFileUri(p.uri, document.uri)).map((p) => p.range.start.line + 1));
+      const otherLines = allMatchLines.filter((l) => l !== usedLine && !inFound.has(l));
+      if (otherLines.length) notes.push(RESULTS.otherOccurrences(name, file.shown, usedLine, otherLines));
+    }
+    if (others.length) notes.push(RESULTS.alsoDefined(name, others));
+    return notes.length ? { ...uses, observed: { ...uses.observed, clipped: otherDefinitionsClipped || uses.observed.clipped }, output: uses.output + "\n\n" + notes.join("\n\n") } : uses;
   }
 
   /** A file the model may see without asking: in the workspace, this chat's scratch folder, a docs/skills folder, or an attached file (as read_file's approval). @param {string} full */
@@ -2045,37 +2065,59 @@ class WorkspaceTools {
   }
 
   /**
-   * Every location, one live-buffer preview line each, grouped by file.
+   * Every location, grouped cleanly per file and line while preserving exact per-range occurrence counts.
+   * Declarations are filtered and references deduplicated by exact source range (never collapsed by file+line).
    * When `defLocs` (from VS Code's definition provider) identifies declaration hit(s) among `found`, labels hits
-   * `[declaration]` / `[reference]`; otherwise keeps a neutral location list without guessing from line text.
+   * `[declaration]` / `[reference]` (with 1-based columns when multiple hits share a line); otherwise keeps a neutral
+   * location list without guessing from line text. Never appends unrelated workspace text matches when semantic LSP
+   * references succeeded.
    */
   async references(/** @type {string} */ name, /** @type {{uri: vscode.Uri, range: vscode.Range}[]} */ found, /** @type {AbortSignal} */ signal, /** @type {{uri: vscode.Uri, range: vscode.Range}[]} */ defLocs = [], /** @type {vscode.TextDocument | null} */ originDoc = null) {
-    /** @type {Map<string, {uri: vscode.Uri, lineSet: Set<number>}>} */
-    const files = new Map();
-    for (const place of found) {
-      const key = place.uri.toString();
-      let entry = files.get(key);
-      if (!entry) { entry = { uri: place.uri, lineSet: new Set() }; files.set(key, entry); }
-      entry.lineSet.add(place.range.start.line);
-    }
-    const defKeys = new Set(defLocs.map((place) => locationLineKey(place.uri, place.range.start.line)));
-    let declCount = 0;
-    /** Every LSP reference (not just the first MAX_REFERENCES), normalized as resolvedPath:line for deduplication. */
-    const counted = new Set();
-    let count = 0;
-    for (const { uri, lineSet } of files.values()) {
-      const norm = uri.scheme === "file" && uri.fsPath ? path.resolve(uri.fsPath).toLowerCase() : "";
-      for (const line of lineSet) {
-        count++;
-        if (norm) counted.add(`${norm}:${line + 1}`);
-        if (defKeys.has(locationLineKey(uri, line))) declCount++;
+    const defExactKeys = new Set();
+    const defStartKeys = new Set();
+    const defStartOnlyKeys = new Set();
+    for (const place of defLocs) {
+      defExactKeys.add(locationRangeKey(place.uri, place.range));
+      const startKey = locationStartKey(place.uri, place.range);
+      defStartKeys.add(startKey);
+      if (!place.range?.end || (place.range.end.line === place.range.start.line && (place.range.end.character ?? 0) === (place.range.start.character ?? 0))) {
+        defStartOnlyKeys.add(startKey);
       }
     }
-    const observed = { clipped: count > MAX_REFERENCES, incomplete: false };
+    const isDeclaration = (/** @type {{uri: vscode.Uri, range: vscode.Range}} */ place) => {
+      if (defExactKeys.has(locationRangeKey(place.uri, place.range))) return true;
+      const startKey = locationStartKey(place.uri, place.range);
+      if (!place.range?.end) return defStartKeys.has(startKey);
+      return defStartOnlyKeys.has(startKey);
+    };
+    const seenRanges = new Set();
+    /** @type {Map<string, {uri: vscode.Uri, lines: Map<number, {col: number, isDecl: boolean}[]>}>} */
+    const files = new Map();
+    let count = 0;
+    let declCount = 0;
+    for (const place of found) {
+      if (!place?.uri || !place?.range?.start) continue;
+      const rKey = locationRangeKey(place.uri, place.range);
+      if (seenRanges.has(rKey)) continue;
+      seenRanges.add(rKey);
+      const fileKey = uriFileKey(place.uri);
+      let entry = files.get(fileKey);
+      if (!entry) { entry = { uri: place.uri, lines: new Map() }; files.set(fileKey, entry); }
+      const line = place.range.start.line;
+      const col = place.range.start.character ?? 0;
+      const isDecl = isDeclaration(place);
+      let lineHits = entry.lines.get(line);
+      if (!lineHits) { lineHits = []; entry.lines.set(line, lineHits); }
+      lineHits.push({ col, isDecl });
+      count++;
+      if (isDecl) declCount++;
+    }
+    const observed = { clipped: false, incomplete: false };
     const labelHits = declCount > 0;
     const out = [];
+    let shownHits = 0;
     // Open only files that actually contribute to the first MAX_REFERENCES displayed preview lines.
-    for (const { uri, lineSet } of files.values()) {
+    for (const { uri, lines } of files.values()) {
       if (out.length >= MAX_REFERENCES || signal?.aborted) break;
       const sameOrigin = sameFileUri(uri, originDoc?.uri);
       const allowed = uri.scheme === "file" && (sameOrigin || this.mayRead(uri.fsPath));
@@ -2084,43 +2126,43 @@ class WorkspaceTools {
       if (!document && allowed) {
         try { document = await vscode.workspace.openTextDocument(uri); } catch { /* preview unavailable */ }
       }
-      for (const line of [...lineSet].sort((a, b) => a - b)) {
+      for (const [line, lineHits] of [...lines.entries()].sort(([a], [b]) => a - b)) {
         if (out.length >= MAX_REFERENCES) break;
-        const tag = labelHits ? (defKeys.has(locationLineKey(uri, line)) ? " [declaration]" : " [reference]") : "";
+        lineHits.sort((a, b) => a.col - b.col);
+        let tag = "";
+        if (lineHits.length === 1) {
+          tag = labelHits ? (lineHits[0].isDecl ? " [declaration]" : " [reference]") : "";
+        } else if (labelHits) {
+          const declCols = lineHits.filter((h) => h.isDecl).map((h) => h.col + 1);
+          const refCols = lineHits.filter((h) => !h.isDecl).map((h) => h.col + 1);
+          const parts = [];
+          if (declCols.length === 1) parts.push(`declaration col ${declCols[0]}`);
+          else if (declCols.length > 1) parts.push(`${declCols.length} declarations cols ${declCols.join(", ")}`);
+          if (refCols.length === 1) parts.push(`reference col ${refCols[0]}`);
+          else if (refCols.length > 1) parts.push(`${refCols.length} references cols ${refCols.join(", ")}`);
+          tag = ` [${parts.join("; ")}]`;
+        } else {
+          const cols = lineHits.map((h) => h.col + 1);
+          tag = ` [${lineHits.length} hits cols ${cols.join(", ")}]`;
+        }
         if (outside || !document || line >= document.lineCount) observed.incomplete = true;
         else if (document.lineAt(line).text.trim().length > 200) observed.clipped = true;
         const text = outside ? RESULTS.outsideNotShown
           : (document && line < document.lineCount ? document.lineAt(line).text.trim().slice(0, 200) || RESULTS.previewUnavailable : RESULTS.previewUnavailable);
         out.push(`${this.shown(uri.fsPath)}:${line + 1}${tag}: ${text}`);
+        shownHits += lineHits.length;
       }
     }
-    // Language servers miss uses (plain JavaScript through require, dynamic access): whole-word text matches it
-    // didn't count go along, labelled, so the list is never silently short. Skip doc files and cap noise.
-    const base = this.base();
-    /** @type {string[]} */
-    const allExtra = [];
-    for (const line of await this.wordMatches(name, signal).catch(() => { observed.incomplete = true; return []; })) {
-      const m = /^(.+?):(\d+):/.exec(line);
-      if (!m || /\.(?:md|txt)$/i.test(m[1])) continue;
-      const key = `${path.resolve(base, m[1]).toLowerCase()}:${m[2]}`;
-      if (counted.has(key)) continue;
-      const body = line.slice(m[0].length).trim();
-      observed.clipped ||= body.length > 200;
-      allExtra.push(body.length > 200 ? m[0] + body.slice(0, 200) + "…" : m[0] + body);
-    }
-    const extra = allExtra.slice(0, MAX_EXTRA_MATCHES);
-    const extraTail = allExtra.length > MAX_EXTRA_MATCHES ? "\n" + RESULTS.moreProblems(allExtra.length - MAX_EXTRA_MATCHES) : "";
-    observed.clipped ||= !!extraTail || count > out.length;
+    observed.clipped ||= count > shownHits;
     observed.incomplete ||= !!signal?.aborted;
     return { observed, output: RESULTS.references(name, count, files.size, declCount) + "\n" + out.join("\n")
-      + (count > out.length ? "\n" + RESULTS.referencesCapped(count - out.length) : "")
-      + (extra.length ? "\n\n" + RESULTS.alsoText(name) + "\n" + extra.join("\n") + extraTail : ""),
+      + (count > shownHits ? "\n" + RESULTS.referencesCapped(count - shownHits) : ""),
       summary: `References to ${short(name)} · ${count} in ${files.size} file${files.size === 1 ? "" : "s"}` };
   }
 
-  /** Whole-word text matches for a name across the search roots, as path:line:text. */
-  async wordMatches(/** @type {string} */ name, /** @type {AbortSignal} */ signal, caseSensitive = true) {
-    const roots = this.searchRoots();
+  /** Whole-word text matches for a name across the search roots (or an explicit root list), as path:line:text. */
+  async wordMatches(/** @type {string} */ name, /** @type {AbortSignal} */ signal, caseSensitive = true, /** @type {string[] | null} */ customRoots = null) {
+    const roots = customRoots ?? this.searchRoots();
     if (!roots.length) return [];
     // No lookarounds: ripgrep's own engine has none. The character either side is matched instead (or a line's end).
     const edge = nameChars(name);
@@ -2144,21 +2186,57 @@ class WorkspaceTools {
   }
 
   /** No language support answered: whole-word text matches, clearly labelled as such (saves the model a search). */
-  async textMatches(/** @type {string} */ name, /** @type {AbortSignal} */ signal, /** @type {string[] | null} */ prefetched = null) {
+  async textMatches(/** @type {string} */ name, /** @type {AbortSignal} */ signal, /** @type {string[] | null} */ prefetched = null, /** @type {string} */ scope = "") {
     let lines = prefetched ?? await this.wordMatches(name, signal);
-    if (!lines.length) return { output: RESULTS.noHitsAtAll(name), summary: `${short(name)} · not found` };
+    if (!lines.length) return { output: RESULTS.noHitsAtAll(name, scope), summary: `${short(name)} · not found` };
     const more = lines.length > MAX_SEARCH_LINES;
     lines = lines.slice(0, MAX_SEARCH_LINES);
-    return { observed: { clipped: more }, output: RESULTS.noLanguageHits(name) + "\n" + lines.join("\n") + (more ? "\n\n" + RESULTS.searchCapped(MAX_SEARCH_LINES) : ""),
+    return { observed: { clipped: more }, output: RESULTS.noLanguageHits(name, scope) + "\n" + lines.join("\n") + (more ? "\n\n" + RESULTS.searchCapped(MAX_SEARCH_LINES) : ""),
       summary: `${short(name)} · ${lines.length}${more ? "+" : ""} text matches` };
   }
 
   /**
    * No language support answered. For a definition, the files the name appears in that Solder outlines by their text
    * (PowerShell, Structured Text, batch, …): where one defines it, its body. Else whole-word text matches.
+   * For an external/scratch `origin`, scopes text fallback to that file (or its scratch folder) rather than spraying
+   * unrelated workspace projects, and always includes `origin.document` so target-file matches are never missed.
+   * @param {string} name @param {string} find @param {AbortSignal} signal
+   * @param {{file: any, document: vscode.TextDocument} | null} [origin]
    */
-  async textFallback(/** @type {string} */ name, /** @type {string} */ find, /** @type {AbortSignal} */ signal) {
-    const exact = await this.wordMatches(name, signal, true).catch(() => []);
+  async textFallback(name, find, signal, origin = null) {
+    const mergeOriginLines = (/** @type {string[]} */ baseLines, /** @type {boolean} */ caseSensitive) => {
+      if (!origin?.file || !origin?.document) return baseLines;
+      const inDoc = wordMatchesInDocument(origin.document, origin.file.shown, name, caseSensitive);
+      if (!inDoc.length) return baseLines;
+      const seen = new Set(baseLines.map((line) => {
+        const m = /^(.+?):(\d+):/.exec(line);
+        return m ? `${m[1].toLowerCase()}:${m[2]}` : line;
+      }));
+      const extra = inDoc.filter((line) => {
+        const m = /^(.+?):(\d+):/.exec(line);
+        return !seen.has(m ? `${m[1].toLowerCase()}:${m[2]}` : line);
+      });
+      return extra.length ? [...inDoc, ...baseLines.filter((line) => !inDoc.includes(line))] : baseLines;
+    };
+    // External / scratch file: never spray unrelated workspace projects.
+    if (origin?.file && !origin.file.inside) {
+      const inScratch = this.inScratch(origin.file.full);
+      const scratchDir = inScratch ? path.dirname(origin.file.full) : "";
+      const scopeLabel = inScratch ? this.shown(scratchDir) : origin.file.shown;
+      const caseless = CASELESS_KIND.has(textKind(origin.file.full));
+      let lines = inScratch
+        ? await this.wordMatches(name, signal, true, [scratchDir]).catch(() => [])
+        : [];
+      lines = mergeOriginLines(lines, true);
+      if (!lines.length && caseless) {
+        lines = inScratch
+          ? await this.wordMatches(name, signal, false, [scratchDir]).catch(() => [])
+          : [];
+        lines = mergeOriginLines(lines, false);
+      }
+      return this.textMatches(name, signal, lines, scopeLabel);
+    }
+    const exact = mergeOriginLines(await this.wordMatches(name, signal, true).catch(() => []), true);
     let lines = exact;
     const tried = new Set();
     const tryDefs = async (/** @type {string[]} */ list) => {
@@ -2181,8 +2259,11 @@ class WorkspaceTools {
     }
     // Case-insensitive languages (PowerShell, ST/SCL, TwinCAT, SQL, batch): retry case-insensitively when exact missed.
     if (!exact.length || exact.some((line) => CASELESS_KIND.has(textKind(/^(.+?):\d+:/.exec(line)?.[1] ?? "")))) {
-      const looseLines = (await this.wordMatches(name, signal, false).catch(() => []))
+      let looseLines = (await this.wordMatches(name, signal, false).catch(() => []))
         .filter((line) => CASELESS_KIND.has(textKind(/^(.+?):\d+:/.exec(line)?.[1] ?? "")));
+      if (origin?.file && CASELESS_KIND.has(textKind(origin.file.full))) {
+        looseLines = mergeOriginLines(looseLines, false);
+      }
       if (find === "definition" && looseLines.length) {
         const own = await tryDefs(looseLines);
         if (own) return own;
@@ -2195,7 +2276,7 @@ class WorkspaceTools {
         }
       }
     }
-    return this.textMatches(name, signal, lines);
+    return this.textMatches(name, signal, lines, "");
   }
 
   /**
@@ -3012,20 +3093,76 @@ class WorkspaceTools {
       summary: `Searched docs for "${short(query)}" · ${hits.length} passage${hits.length === 1 ? "" : "s"}` };
   }
 
-  /** Lines matching this whole-word/path-boundary stem under a folder (ripgrep, or JS fallback), as path:line:text. @param {string} root @param {string} text */
-  textLines(root, text) {
+  /** Lines matching this whole-word/path-boundary stem (or a prebuilt regex when `rawPattern` is true) under a folder, as path:line:text.
+   * @param {string} root @param {string} text @param {boolean} [rawPattern] */
+  textLines(root, text, rawPattern = false) {
     const rg = this.ripgrep();
-    const edge = nameChars(text);
-    const query = `(?:^|[^${edge}])${escapeRegex(text)}(?:$|[^${edge}])`;
+    const query = rawPattern ? text : (() => { const edge = nameChars(text); return `(?:^|[^${edge}])${escapeRegex(text)}(?:$|[^${edge}])`; })();
     const signal = AbortSignal.timeout(15_000);
     return rg ? this.searchWithRipgrep(rg, root, query, true, undefined, signal, false, { ignoreCase: true })
       : this.searchInJs(root, query, true, undefined, false, { ignoreCase: true, signal });
   }
 
+  /**
+   * Bounded, non-recursive scan of regular non-symlink sibling files in an external/scratch folder for move hints.
+   * Never follows links, never descends into nested trees, and never touches unrelated workspace folders.
+   * @param {string} parentDir @param {string} pattern @param {string[]} excludeFulls
+   * @returns {Promise<{checked: boolean, lines: string[]}>}
+   */
+  async siblingMentions(parentDir, pattern, excludeFulls) {
+    if (!parentDir || path.parse(parentDir).root === parentDir) return { checked: false, lines: [] };
+    /** @type {fs.Dirent[]} */
+    let entries;
+    try { entries = await fs.promises.readdir(parentDir, { withFileTypes: true }); }
+    catch { return { checked: false, lines: [] }; }
+    const excluded = new Set(excludeFulls.map((p) => path.resolve(p).toLowerCase()));
+    const files = entries
+      .filter((entry) => entry.isFile() && !entry.isSymbolicLink())
+      .map((entry) => path.join(parentDir, entry.name))
+      .filter((full) => !excluded.has(path.resolve(full).toLowerCase()));
+    const MAX_EXTERNAL_SIBLINGS = 200;
+    const cappedFiles = files.slice(0, MAX_EXTERNAL_SIBLINGS);
+    let re;
+    try { re = new RegExp(pattern, "i"); } catch { return { checked: false, lines: [] }; }
+    /** @type {string[]} */
+    const lines = [];
+    const cap = MOVE_MENTIONS + 20;
+    for (let i = 0; i < cappedFiles.length && lines.length < cap; i += 8) {
+      const batch = cappedFiles.slice(i, i + 8);
+      const hits = await Promise.all(batch.map(async (full) => {
+        try {
+          const st = await fs.promises.stat(full);
+          if (st.size > 1_000_000) return [];
+          const text = decodeText(await fs.promises.readFile(full));
+          if (text === null || text.includes("\u0000")) return [];
+          const shown = this.shown(full);
+          const out = [];
+          const rawLines = text.split(/\r\n|\r|\n/);
+          for (let ln = 0; ln < rawLines.length; ln++) {
+            if (re.test(rawLines[ln])) {
+              out.push(`${shown}:${ln + 1}:${rawLines[ln].length > 300 ? rawLines[ln].slice(0, 300) + "…" : rawLines[ln]}`);
+              if (out.length >= cap) break;
+            }
+          }
+          return out;
+        } catch { return []; }
+      }));
+      for (const list of hits) {
+        for (const line of list) {
+          lines.push(line);
+          if (lines.length >= cap) break;
+        }
+        if (lines.length >= cap) break;
+      }
+    }
+    return { checked: true, lines };
+  }
+
   /** VS Code's own rg.exe, or null (then a JS search is used). */
   ripgrep() {
     if (this._rg !== undefined) return this._rg;
-    const app = vscode.env.appRoot;
+    const app = vscode.env?.appRoot;
+    if (!app) { this._rg = null; return null; }
     const exe = process.platform === "win32" ? "rg.exe" : "rg";
     const candidates = [
       path.join(app, "node_modules.asar.unpacked", "@vscode", "ripgrep-universal", "bin", `${process.platform}-${process.arch}`, exe),
@@ -3056,7 +3193,7 @@ class WorkspaceTools {
   }
 
   /**
-   * @param {{target?: string, count?: boolean, ignoreCase?: boolean, signal?: AbortSignal, crlf?: boolean}} [options] what to search in root ("." for all of it, else one file
+   * @param {{target?: string, count?: boolean, ignoreCase?: boolean, signal?: AbortSignal, crlf?: boolean, multiline?: boolean}} [options] what to search in root ("." for all of it, else one file
    * there), and whether to count each file's matching lines (path:count) instead of listing them
    * @returns {Promise<string[]>}
    */
@@ -3064,21 +3201,26 @@ class WorkspaceTools {
     /** @type {boolean} */ regex, /** @type {string | undefined} */ glob, /** @type {AbortSignal} */ signal, caseSensitive = false, options = {}) {
     const target = options.target || ".";
     const one = target !== ".";
+    const isLiteralMultiline = !regex && query.includes("\n");
+    const effectiveRegex = regex || isLiteralMultiline;
+    const effectiveQuery = isLiteralMultiline ? literalMultilineRegex(query) : query;
+    const useMultiline = Boolean(options.multiline || isLiteralMultiline || (regex && patternIsMultiline(query)));
     const useCrlf = options.crlf !== false;
     const caseFlag = caseSensitive ? "--case-sensitive" : options.ignoreCase ? "--ignore-case" : "--smart-case";
     const args = ["--line-number", "--no-heading", "--with-filename", "--color", "never", caseFlag, "--max-columns", "300",
       "--max-columns-preview", "--no-messages"];
     if (useCrlf) args.push("--crlf");
+    if (useMultiline) args.push("-U");
     // A file asked for by name is searched whatever its size, and as far as the line limit (a long log); in a folder,
     // big files are skipped and each file gives at most MAX_PER_FILE lines (+1 to detect overflow). A count counts all.
     if (!one) args.push("--max-filesize", "5M");
     if (options.count) args.push("--count");
     else args.push("--max-count", one ? String(MAX_SEARCH_LINES + 1) : String(MAX_PER_FILE + 1));
-    if (!regex) args.push("--fixed-strings");
+    if (!effectiveRegex) args.push("--fixed-strings");
     // As find_files reads a glob: any case, backslashes as slashes, and a folder (or "folder/") as everything in it.
     if (glob && !one) args.push("--glob-case-insensitive", "--glob", rgGlob(root, String(glob)));
     // Paths printed with "/" (only the paths: a matched line's own backslashes are its text, kept as they are).
-    args.push("--path-separator", "/", "--regexp", query, "--", target);
+    args.push("--path-separator", "/", "--regexp", effectiveQuery, "--", target);
     return new Promise((resolve, reject) => {
       const child = spawn(rg, args, { cwd: root, windowsHide: true, signal });
       let out = "";
@@ -3117,7 +3259,18 @@ class WorkspaceTools {
             this.searchWithRipgrep(rg, root, query, regex, glob, signal, caseSensitive, { ...options, crlf: false }).then(resolve, reject);
             return;
           }
+          // ripgrep forbids literal \n without -U; retry once with -U enabled.
+          if (!useMultiline && /literal "\\n" is not allowed/i.test(errors)) {
+            this.searchWithRipgrep(rg, root, query, regex, glob, signal, caseSensitive, { ...options, multiline: true }).then(resolve, reject);
+            return;
+          }
           const lines = errors.trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+          // Never tell a regex: false caller to fix a regex if an unsupported pattern still fails.
+          if (!regex) {
+            const first = lines[0] || "";
+            reject(new ToolError(!first || /regex/i.test(first) ? RESULTS.searchFailed : first));
+            return;
+          }
           // ripgrep explains a bad pattern on the lines after "regex parse error:"; keep the explanation.
           if (/regex parse error/i.test(errors)) { reject(new ToolError(RESULTS.badRegex + (lines.length > 1 ? ` (${lines[lines.length - 1].replace(/^error:\s*/i, "")})` : ""))); return; }
           reject(new ToolError(lines[0] || RESULTS.searchFailed));
@@ -3159,9 +3312,11 @@ class WorkspaceTools {
    */
   async searchInJs(/** @type {string} */ root, /** @type {string} */ query, /** @type {boolean} */ regex,
     /** @type {string | undefined} */ glob, caseSensitive = false, options = {}) {
+    const isLiteralMultiline = !regex && query.includes("\n");
+    const multiline = isLiteralMultiline || (regex && patternIsMultiline(query));
     const flags = caseSensitive ? "" : options.ignoreCase ? "i" : /[A-Z]/.test(query) ? "" : "i";
-    const pat = regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    try { new RegExp(pat, flags); } catch { throw new ToolError(RESULTS.badRegex); }
+    const pat = isLiteralMultiline ? literalMultilineRegex(query) : regex ? query : escapeRegex(query);
+    try { new RegExp(pat, multiline ? flags + "m" : flags); } catch { throw new ToolError(regex ? RESULTS.badRegex : RESULTS.searchFailed); }
     if (options.signal?.aborted) throw new ToolError(RESULTS.stopped);
     const one = options.text ? options.text.file : options.target && options.target !== "." ? path.join(root, options.target) : "";
     const files = one ? [{ fsPath: one }] : await this.listFiles(root, globOf(glob ? rgGlob(root, glob) : "**/*"), 5000, options.signal);
@@ -3175,6 +3330,7 @@ class WorkspaceTools {
       res = await runWorkerTask("regexSearch", {
         pattern: pat,
         flags,
+        multiline,
         items,
         one: !!one,
         countOnly: !!options.count,
@@ -3189,7 +3345,7 @@ class WorkspaceTools {
       if (error instanceof WorkerTimeoutError) throw new ToolError(RESULTS.searchTimedOut(SEARCH_MS / 1000));
       throw error;
     }
-    if (res.badRegex) throw new ToolError(RESULTS.badRegex);
+    if (res.badRegex) throw new ToolError(regex ? RESULTS.badRegex : RESULTS.searchFailed);
     const lines = res.lines || [];
     if (res.timedOut && !lines.length) throw new ToolError(RESULTS.searchTimedOut(SEARCH_MS / 1000));
     if (res.timedOut) /** @type {any} */ (lines).incomplete = true;
@@ -3431,24 +3587,52 @@ class WorkspaceTools {
    */
   async editFile(args, chat, hint, /** @type {any} */ ctx = {}) {
     const file = ctx.resolved || this.resolve(args.path);
-    const { document, text, old, found, diskBefore } = await this.plannedEdit(args, ctx.signal, file);
+    const { document, text, old, found, diskBefore, mixedClosed, raw, rawText, rawNext, diskMixedEol } = await this.plannedEdit(args, ctx.signal, file);
     const preBackupAnchor = await this._samplePreBackupAnchor(file, true);
     // A folder with rules the model hadn't seen when it wrote this: they come back, and the edit waits for its next call.
     const rules = await this.rulesFirstAsync(file, chat, ctx.signal, ctx);
     if (rules) return rules;
     const { start, length, replaced } = found;
     const shiftNote = found.note;
-    const next = text.slice(0, start) + replaced + text.slice(start + length);
-    keepsText(document, next);
+    const hadUnsaved = Boolean(document?.isDirty);
     const before = this.baseline(file, hint);
-    const backup = await this.backup(chat, file, text);
-    const change = { path: file.full, shown: file.shown, backup, created: false, after: "", afterCode: "" };
-    const uncertain = await this.commitText(ctx, change, diskBefore, async (markMutating) => {
-      if (document.getText() !== text || document.isClosed) throw new ToolError(TEXTS.targetChanged);
-      const edit = new vscode.WorkspaceEdit();
-      edit.replace(document.uri, new vscode.Range(document.positionAt(start), document.positionAt(start + length)), replaced);
-      return applyAndSaveText(edit, file, document, text, next, diskBefore, change, ctx, () => this.openTarget(file.full), markMutating);
-    }, text, file.real, file.leafNative, preBackupAnchor);
+    /** @type {any} */
+    const change = { path: file.full, shown: file.shown, backup: "", created: false, after: "", afterCode: "" };
+    const saveMeta = { diskMixedEol: Boolean(diskMixedEol) };
+    let uncertain;
+    if (mixedClosed && raw && rawText !== undefined && rawNext !== undefined) {
+      const legacy = !hasUtfBom(raw) && isWindows1252(raw);
+      if (legacy && (!encodeWindows1252(rawText)?.equals(raw) || !encodeWindows1252(rawNext) || rawNext.includes("\0"))) {
+        throw new ToolError(RESULTS.legacyEncoding);
+      }
+      const nextBytes = encodedLike(raw, rawText, rawNext);
+      change.backup = await this.backup(chat, file, rawText);
+      change.mixedEol = true;
+      change.bytesAfter = hashBytes(nextBytes);
+      if (legacy) change.windows1252 = true;
+      uncertain = await this.commitText(ctx, change, diskBefore, async (markMutating) => {
+        if (this.openTarget(file.full)) throw new ToolError(TEXTS.targetChanged);
+        replaceClosedBytes(file.full, raw, nextBytes, markMutating);
+        return rawNext;
+      }, rawText, file.real, file.leafNative, preBackupAnchor);
+    } else {
+      const doc = /** @type {vscode.TextDocument} */ (document);
+      const next = text.slice(0, start) + replaced + text.slice(start + length);
+      keepsText(doc, next);
+      change.backup = await this.backup(chat, file, text);
+      const prevSaveMeta = ctx._saveMeta;
+      ctx._saveMeta = saveMeta;
+      try {
+        uncertain = await this.commitText(ctx, change, diskBefore, async (markMutating) => {
+          if (doc.getText() !== text || doc.isClosed) throw new ToolError(TEXTS.targetChanged);
+          const edit = new vscode.WorkspaceEdit();
+          edit.replace(doc.uri, new vscode.Range(doc.positionAt(start), doc.positionAt(start + length)), replaced);
+          return applyAndSaveText(edit, file, doc, text, next, diskBefore, change, ctx, () => this.openTarget(file.full), markMutating);
+        }, text, file.real, file.leafNative, preBackupAnchor);
+      } finally {
+        ctx._saveMeta = prevSaveMeta;
+      }
+    }
     if (uncertain) return uncertain;
     const removed = lineCount(old);
     const added = lineCount(replaced);
@@ -3457,10 +3641,14 @@ class WorkspaceTools {
       return null;
     });
     if (!problems) return { failed: true, change, output: TEXTS.diagnosticsFailed, summary: "Saved without diagnostics: " + file.shown };
-    const result = this._edited(file, change, text, removed, added, start, shiftNote, problems);
+    const eolNote = !mixedClosed && saveMeta.diskMixedEol && document
+      ? RESULTS.mixedEolNormalized(document.eol === vscode.EndOfLine.CRLF ? "CRLF" : "LF")
+      : "";
+    const extraNotes = (hadUnsaved ? RESULTS.savedUnsaved : "") + eolNote;
+    const result = this._edited(file, change, text, removed, added, start, shiftNote + extraNotes, problems);
     // Every place at once (replace_all): how many, and where, in place of the one range.
     if (found.places) {
-      result.output = RESULTS.editedAll(file.shown, found.places.length, found.places.slice(0, 12)) + problems.text + (SIGNED.test(text) ? "\n" + RESULTS.signatureBroken : "");
+      result.output = RESULTS.editedAll(file.shown, found.places.length, found.places.slice(0, 12)) + extraNotes + problems.text + (SIGNED.test(text) ? "\n" + RESULTS.signatureBroken : "");
       result.summary = `Edited ${file.shown} · ${found.places.length} place${found.places.length === 1 ? "" : "s"}` + problems.summary;
     }
     return result;
@@ -3476,12 +3664,45 @@ class WorkspaceTools {
     this.assertNotBuiltin(file);
     await this.mustBeFile(file);
     const already = this.openTarget(file.full);
-    const document = await vscode.workspace.openTextDocument(already?.uri || file.uri);
+    if (!already) {
+      let raw;
+      try { raw = await readHandleBytesAsync(file.full); }
+      catch { throw new ToolError(RESULTS.unverified(file.shown)); }
+      const decoded = decodeText(raw);
+      if (decoded !== null && hasMixedEol(decoded)) {
+        const { lfText, lfToRaw } = normalizeWithOffsetMap(decoded);
+        const planned = planEdit(file.shown, lfText, args, "\n");
+        const rawNext = applyMixedEolPlan(decoded, lfText, lfToRaw, args, planned);
+        return {
+          file, document: /** @type {vscode.TextDocument | null} */ (null), text: lfText, eol: "\n",
+          diskBefore: hashBytes(raw), mixedClosed: true, raw, rawText: decoded, rawNext, diskMixedEol: false,
+          ...planned,
+        };
+      }
+      const document = await vscode.workspace.openTextDocument(file.uri);
+      if (!sameEditorPath(document.uri.fsPath, file.full)) throw new ToolError(TEXTS.targetChanged);
+      const diskBefore = await freshen(document, file, signal, raw);
+      const text = document.getText();
+      const eol = document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
+      return {
+        file, document, text, eol, diskBefore, mixedClosed: false,
+        raw: /** @type {Buffer | undefined} */ (undefined), rawText: /** @type {string | undefined} */ (undefined),
+        rawNext: /** @type {string | undefined} */ (undefined), diskMixedEol: false,
+        ...planEdit(file.shown, text, args, eol),
+      };
+    }
+    const document = await vscode.workspace.openTextDocument(already.uri);
     if (!sameEditorPath(document.uri.fsPath, file.full)) throw new ToolError(TEXTS.targetChanged);
-    const diskBefore = await freshen(document, file, signal);
+    const freshMeta = { mixedEol: false };
+    const diskBefore = await freshen(document, file, signal, undefined, freshMeta);
     const text = document.getText();
     const eol = document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
-    return { file, document, text, eol, diskBefore, ...planEdit(file.shown, text, args, eol) };
+    return {
+      file, document, text, eol, diskBefore, mixedClosed: false,
+      raw: /** @type {Buffer | undefined} */ (undefined), rawText: /** @type {string | undefined} */ (undefined),
+      rawNext: /** @type {string | undefined} */ (undefined), diskMixedEol: freshMeta.mixedEol || hasMixedEol(text),
+      ...planEdit(file.shown, text, args, eol),
+    };
   }
 
   /** An edit's result, once it's made. */
@@ -3511,6 +3732,7 @@ class WorkspaceTools {
       if (!notFoundError(error)) throw new ToolError(RESULTS.notWritable(file.shown));
     }
     let open = this.openTarget(file.full);
+    const hadUnsaved = Boolean(open?.isDirty);
     // VS Code's copy made the disk's first (as an edit does): the backup, and the "unchanged" check, are of what's there.
     let diskBefore = open ? await freshen(open, file, ctx.signal) : undefined;
     // #5: a file that isn't open is read as its encoding says (UTF-16 included), so its backup is its text.
@@ -3589,7 +3811,7 @@ class WorkspaceTools {
       return null;
     });
     if (!problems) return { failed: true, change, output: TEXTS.diagnosticsFailed, summary: "Saved without diagnostics: " + file.shown };
-    return { output: RESULTS.written(exists, file.shown, lines) + problems.text + (exists && SIGNED.test(previous) ? "\n" + RESULTS.signatureBroken : ""),
+    return { output: RESULTS.written(exists, file.shown, lines) + (hadUnsaved ? RESULTS.savedUnsaved : "") + problems.text + (exists && SIGNED.test(previous) ? "\n" + RESULTS.signatureBroken : ""),
       summary: `${exists ? "Wrote" : "Created"} ${file.shown} · ${lines} lines` + problems.summary,
       change };
   }
@@ -3813,10 +4035,10 @@ class WorkspaceTools {
       const count = `${fresh.length}${before.checked ? " new" : ""} problem${fresh.length === 1 ? "" : "s"}`;
       return { text: (before.checked ? RESULTS.newProblems : RESULTS.problemsNow)(file.shown, lines, fresh.length - 10), summary: ` · ${count}` };
     }
-    // Checked cleanly by VS Code's language support: confirm explicitly so models don't run a follow-up problems call.
+    // Checked cleanly by VS Code's language support: confirm explicitly, scoped to the checked file only.
     // Built-in VS Code code languages (CODE_FILE) check open tabs even in clean workspaces before any error occurs.
     if (heard || (plan.checked && (this._diagnosed.has(plan.language) || CODE_FILE.test(file.full)))) {
-      return { text: RESULTS.noNewProblems, summary: "" };
+      return { text: RESULTS.noNewProblems(file.shown), summary: "" };
     }
     // Code only an extension checks, in a kind nothing has reported on: once a task for each file.
     if (!NEEDS_EXTENSION.test(file.full)) return { text: "", summary: "" };
@@ -3911,12 +4133,23 @@ class WorkspaceTools {
     const files = folder ? measure(target.full).files : null;
     // A move breaks whatever used the old path: show the model those lines now, so it fixes them
     // (in live tests a note alone was ignored three times in four).
+    // Match full filename (or path-qualified module stem), never bare generic stems; for external/scratch paths,
+    // search only the renamed file's own parent directory (bounded) and never spray unrelated workspace projects.
     let mentions = "";
-    if (!copy && root) {
-      const name = path.basename(source.full).replace(/\.[^.]+$/, "");
-      if (name.length >= 3) {
+    if (!copy) {
+      const baseName = path.basename(source.full);
+      const pattern = moveMentionRegex(baseName, folder);
+      if (source.inside && root && pattern) {
         const base = this.base();
-        const allLines = (await this.textLines(base, name).catch(() => []))
+        const searchRoot = within(source.full, base) ? base : (this.rootOf(source.full) || base);
+        const foundLines = await this.textLines(searchRoot, pattern, true).catch(() => []);
+        const remap = searchRoot !== base && !/** @type {any} */ (foundLines).shownPaths;
+        const allLines = foundLines
+          .map((line) => {
+            if (!remap) return line;
+            const m = /^(.+?):(\d+:)/.exec(line);
+            return m ? this.shown(path.join(searchRoot, m[1])) + ":" + m[2] + line.slice(m[0].length) : line;
+          })
           .filter((line) => {
             const m = /^(.+?):\d+:/.exec(line);
             return !!m && !within(path.resolve(base, m[1]), target.full);
@@ -3924,7 +4157,16 @@ class WorkspaceTools {
         const lines = allLines.slice(0, MOVE_MENTIONS);
         if (lines.length) {
           const extra = allLines.length > MOVE_MENTIONS ? "\n" + RESULTS.moreProblems(allLines.length - MOVE_MENTIONS) : "";
-          mentions = "\n\n" + RESULTS.moveMentions(name, lines) + extra;
+          mentions = "\n\n" + RESULTS.moveMentions(baseName, lines) + extra;
+        }
+      } else if (!source.inside && pattern) {
+        const extScan = await this.siblingMentions(path.dirname(source.full), pattern, [source.full, target.full]);
+        if (!extScan.checked) {
+          mentions = RESULTS.moveUnchecked;
+        } else if (extScan.lines.length) {
+          const lines = extScan.lines.slice(0, MOVE_MENTIONS);
+          const extra = extScan.lines.length > MOVE_MENTIONS ? "\n" + RESULTS.moreProblems(extScan.lines.length - MOVE_MENTIONS) : "";
+          mentions = "\n\n" + RESULTS.moveMentions(baseName, lines) + extra;
         }
       }
     }
@@ -4181,6 +4423,14 @@ class WorkspaceTools {
         verify();
         fs.writeFileSync(change.path, restored, { flag: "wx" });
       }
+      return;
+    }
+    if (change.mixedEol && !this.openTarget(change.path) && fs.existsSync(change.path)) {
+      const current = fs.readFileSync(change.path);
+      if (!force && change.bytesAfter && hashBytes(current) !== change.bytesAfter) throw new ToolError(TEXTS.targetChanged);
+      const restored = encodedLike(current, null, text);
+      verify();
+      replaceClosedBytes(change.path, current, restored);
       return;
     }
     if (!fs.existsSync(change.path)) {
@@ -4482,10 +4732,110 @@ function escapeRegex(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/** Reject reversed read_file bounds (end_line < start_line) before clamping; preserves EOF clipping when end_line >= start_line. @param {any} args */
+function checkReadRange(args) {
+  if (args?.end_line === undefined || args?.end_line === null) return;
+  const end = Number(args.end_line);
+  const start = args?.start_line !== undefined && args?.start_line !== null ? Number(args.start_line) : 1;
+  if (Number.isFinite(start) && Number.isFinite(end) && end < start) {
+    throw new ToolError(RESULTS.reversedRange(start, end));
+  }
+}
+
+/** 1-based line numbers in `document` where `name` appears as a whole word. @param {vscode.TextDocument} document @param {string} name @returns {number[]} */
+function matchingLinesOf(document, name) {
+  if (!name) return [];
+  const edge = nameChars(name);
+  const word = new RegExp(`(?<![${edge}])${escapeRegex(name)}(?![${edge}])`);
+  const lines = [];
+  for (let index = 0; index < document.lineCount; index++) {
+    if (word.test(document.lineAt(index).text)) lines.push(index + 1);
+  }
+  return lines;
+}
+
+/** Whole-word matches for `name` directly inside an open document (zero extra syscalls), formatted as shown:line:text.
+ * @param {vscode.TextDocument} document @param {string} shown @param {string} name @param {boolean} caseSensitive */
+function wordMatchesInDocument(document, shown, name, caseSensitive) {
+  if (!name) return [];
+  const edge = nameChars(name);
+  const word = new RegExp(`(?<![${edge}])${escapeRegex(name)}(?![${edge}])`, caseSensitive ? "" : "i");
+  const out = [];
+  for (let index = 0; index < document.lineCount; index++) {
+    const text = document.lineAt(index).text;
+    if (word.test(text)) out.push(`${shown}:${index + 1}:${text.length > 300 ? text.slice(0, 300) + "…" : text}`);
+  }
+  return out;
+}
+
+/** Whether a regex pattern matches across newlines (contains a real newline or unescaped \n / \x0a / \u000a / \cJ). @param {string} pattern */
+function patternIsMultiline(pattern) {
+  if (pattern.includes("\n")) return true;
+  for (let i = 0; i < pattern.length; i++) {
+    if (pattern[i] !== "\\") continue;
+    const next = pattern[i + 1];
+    if (next === undefined) break;
+    if (next === "n") return true;
+    if (next === "x" && /^0a/i.test(pattern.slice(i + 2, i + 4))) return true;
+    if (next === "u" && /^000a/i.test(pattern.slice(i + 2, i + 6))) return true;
+    if (next === "c" && (pattern[i + 2] === "J" || pattern[i + 2] === "j")) return true;
+    i++;
+  }
+  return false;
+}
+
+/** Convert a literal multiline query to a regex whose line breaks match both LF and CRLF cleanly. @param {string} query */
+function literalMultilineRegex(query) {
+  return query.split(/\r?\n/).map(escapeRegex).join("\\r?\\n");
+}
+
+/** Extensions commonly imported without their suffix in path segments (e.g. require('./app')). */
+const MODULE_IMPORT_EXT = /^\.(?:[cm]?[jt]sx?|py|rb|lua|ps1|psm1|s?css|less|json|vue|svelte)$/i;
+
+/**
+ * Targeted regex for move_item reference hints: matches the full filename (or path-qualified module stem / folder
+ * segment), never spraying bare generic stems like "move" across unrelated identifiers or prose.
+ * @param {string} baseName @param {boolean} folder
+ */
+function moveMentionRegex(baseName, folder) {
+  if (!baseName) return "";
+  if (folder) {
+    if (baseName.length < 3) return "";
+    const esc = escapeRegex(baseName);
+    return `(?:[\\\\/]${esc}(?:$|[\\\\/'"\`\\s,;)])|(?:^|[^\\w$.-])${esc}[\\\\/])`;
+  }
+  const ext = path.extname(baseName);
+  const stem = ext ? baseName.slice(0, -ext.length) : baseName;
+  if (!ext && baseName.length < 3) return "";
+  const edge = nameChars(baseName);
+  const fullPat = `(?:^|[^${edge}])${escapeRegex(baseName)}(?:$|[^${edge}])`;
+  if (ext && MODULE_IMPORT_EXT.test(ext) && stem.length >= 3) {
+    return `(?:${fullPat}|[\\\\/]${escapeRegex(stem)}(?:$|[^\\w$.-]))`;
+  }
+  return fullPat;
+}
+
+/** Normalized file-path key for a URI (case-insensitive on Windows). @param {vscode.Uri} uri */
+function uriFileKey(uri) {
+  return uri?.scheme === "file" && uri.fsPath ? path.resolve(uri.fsPath).toLowerCase() : String(uri?.toString?.() || "");
+}
+
+/** Normalized file-path + start position key. @param {vscode.Uri} uri @param {vscode.Range} range */
+function locationStartKey(uri, range) {
+  return `${uriFileKey(uri)}#${range.start.line}:${range.start.character ?? 0}`;
+}
+
+/** Normalized file-path + exact source range key (start..end when end is present). @param {vscode.Uri} uri @param {vscode.Range} range */
+function locationRangeKey(uri, range) {
+  const sl = range.start.line;
+  const sc = range.start.character ?? 0;
+  if (!range.end) return `${uriFileKey(uri)}#${sl}:${sc}`;
+  return `${uriFileKey(uri)}#${sl}:${sc}-${range.end.line}:${range.end.character ?? 0}`;
+}
+
 /** Normalized file-path + 1-based line key for matching definition and reference hits. @param {vscode.Uri} uri @param {number} line */
 function locationLineKey(uri, line) {
-  const base = uri?.scheme === "file" && uri.fsPath ? path.resolve(uri.fsPath).toLowerCase() : String(uri?.toString?.() || "");
-  return `${base}:${line + 1}`;
+  return `${uriFileKey(uri)}:${line + 1}`;
 }
 
 /** Whether two URIs point to the same local file (case-insensitive on Windows). @param {vscode.Uri | undefined} a @param {vscode.Uri | undefined} b */
@@ -4494,7 +4844,7 @@ function sameFileUri(a, b) {
     && path.resolve(a.fsPath).toLowerCase() === path.resolve(b.fsPath).toLowerCase();
 }
 
-/** Location and LocationLink results as {uri, range}, without repeats. When `selection` is true, keeps `targetSelectionRange` (the identifier's own line). @param {any} result @param {boolean} [selection] */
+/** Location and LocationLink results as {uri, range}, deduplicated by exact source range. When `selection` is true, keeps `targetSelectionRange` (the identifier's own range). @param {any} result @param {boolean} [selection] */
 function locations(result, selection = false) {
   const list = Array.isArray(result) ? result : result ? [result] : [];
   const seen = new Set();
@@ -4503,10 +4853,11 @@ function locations(result, selection = false) {
     const uri = item?.targetUri ?? item?.uri;
     const range = item?.targetSelectionRange ?? item?.targetRange ?? item?.range;
     if (!uri || !range) continue;
-    const key = `${uri.toString()}#${range.start.line}:${range.start.character}`;
+    const kept = !selection && item?.targetRange && item?.targetSelectionRange ? item.targetRange : range;
+    const key = locationRangeKey(uri, kept);
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ uri, range: !selection && item?.targetRange && item?.targetSelectionRange ? item.targetRange : range });
+    out.push({ uri, range: kept });
   }
   return out;
 }
@@ -4865,12 +5216,90 @@ async function decodeForDocument(document, raw) {
   return decodeText(raw);
 }
 
+/** Whether text contains mixed line endings (e.g. both CRLF and bare LF, or standalone CR with another kind). @param {string} text */
+function hasMixedEol(text) {
+  const hasCrlf = text.includes("\r\n");
+  const hasBareLf = /(?:^|[^\r])\n/.test(text);
+  const hasBareCr = /\r(?!\n)/.test(text);
+  return (hasCrlf && hasBareLf) || (hasBareCr && (hasCrlf || hasBareLf));
+}
+
+/** Whether a raw buffer starts with a UTF-8 or UTF-16 BOM. @param {Buffer} raw */
+function hasUtfBom(raw) {
+  return (raw[0] === 0xff && raw[1] === 0xfe)
+    || (raw[0] === 0xfe && raw[1] === 0xff)
+    || (raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf);
+}
+
+/** Normalize mixed-EOL text to LF while keeping an exact index map back to offsets in `rawText`. @param {string} rawText */
+function normalizeWithOffsetMap(rawText) {
+  const parts = [];
+  /** @type {number[]} */
+  const lfToRaw = [];
+  for (let r = 0; r < rawText.length;) {
+    lfToRaw.push(r);
+    if (rawText[r] === "\r" && rawText[r + 1] === "\n") {
+      parts.push("\n");
+      r += 2;
+    } else if (rawText[r] === "\r") {
+      parts.push("\n");
+      r += 1;
+    } else {
+      parts.push(rawText[r]);
+      r += 1;
+    }
+  }
+  lfToRaw.push(rawText.length);
+  return { lfText: parts.join(""), lfToRaw };
+}
+
+/** Dominant line ending in mixed-EOL text (used only for newly inserted multi-line replacements). @param {string} rawText */
+function dominantEol(rawText) {
+  const crlf = (rawText.match(/\r\n/g) || []).length;
+  const bareLf = (rawText.match(/(?:^|[^\r])\n/g) || []).length;
+  return crlf > bareLf ? "\r\n" : "\n";
+}
+
+/**
+ * Apply a `planEdit` result (computed on LF-normalized text) back onto `rawText` via `lfToRaw`, preserving all
+ * unrelated line endings byte-for-byte — including between separate matches in `replace_all`.
+ * @param {string} rawText @param {string} lfText @param {number[]} lfToRaw @param {any} args
+ * @param {{old: string, found: {start: number, length: number, replaced: string, note: string, places?: number[]}}} planned
+ */
+function applyMixedEolPlan(rawText, lfText, lfToRaw, args, planned) {
+  const fallbackEol = dominantEol(rawText);
+  const adaptEol = (/** @type {string} */ replacement, /** @type {string} */ replacedRaw) => {
+    if (!replacement.includes("\n")) return replacement;
+    const spanCrlf = replacedRaw.includes("\r\n");
+    const spanBareLf = /(?:^|[^\r])\n/.test(replacedRaw);
+    const localEol = spanCrlf && !spanBareLf ? "\r\n" : spanBareLf && !spanCrlf ? "\n" : fallbackEol;
+    return localEol === "\n" ? replacement : replacement.replace(/\n/g, localEol);
+  };
+  if (args.replace_all === true || args.replace_all === "true") {
+    const old = planned.old;
+    const rep = toEol(String(args.new_text), "\n");
+    let out = "";
+    let lastRaw = 0;
+    for (let pos = lfText.indexOf(old); pos >= 0; pos = lfText.indexOf(old, pos + old.length)) {
+      const rawStart = lfToRaw[pos];
+      const rawEnd = lfToRaw[pos + old.length];
+      out += rawText.slice(lastRaw, rawStart) + adaptEol(rep, rawText.slice(rawStart, rawEnd));
+      lastRaw = rawEnd;
+    }
+    return out + rawText.slice(lastRaw);
+  }
+  const rawStart = lfToRaw[planned.found.start];
+  const rawEnd = lfToRaw[planned.found.start + planned.found.length];
+  return rawText.slice(0, rawStart) + adaptEol(planned.found.replaced, rawText.slice(rawStart, rawEnd)) + rawText.slice(rawEnd);
+}
+
 /** A clean editor can lag behind disk. Give the watcher time to catch up. Never
  * write a disk snapshot back to trigger a reload, even when the watcher fails.
  * Reads actual bytes asynchronously and returns their SHA-256 digest (undefined when dirty).
  * @param {vscode.TextDocument} document @param {any} file @param {AbortSignal} [signal]
+ * @param {Buffer} [initialRaw] @param {{mixedEol?: boolean}} [meta]
  * @returns {Promise<string | undefined>} */
-async function freshen(document, file, signal) {
+async function freshen(document, file, signal, initialRaw = undefined, meta = undefined) {
   /** @type {{raw: Buffer, digest: string, bytesDigest: string} | undefined} */
   let diskSnap;
   let docVer = -1;
@@ -4878,12 +5307,17 @@ async function freshen(document, file, signal) {
   const isBehind = async (first = false) => {
     if (document.isDirty) return false;
     let raw;
-    try { raw = await readHandleBytesAsync(file.full); }
-    catch { throw new ToolError(RESULTS.unverified(file.shown)); }
+    if (first && initialRaw !== undefined) {
+      raw = initialRaw;
+    } else {
+      try { raw = await readHandleBytesAsync(file.full); }
+      catch { throw new ToolError(RESULTS.unverified(file.shown)); }
+    }
     const bytesDigest = hashBytes(raw);
     if (first || bytesDigest !== diskSnap?.bytesDigest) {
       const decoded = await decodeForDocument(document, raw);
       if (decoded === null) throw new ToolError(RESULTS.unverified(file.shown));
+      if (meta) meta.mixedEol = hasMixedEol(decoded);
       diskSnap = { raw, digest: hash(decoded), bytesDigest };
     }
     const ver = typeof document.version === "number" ? document.version : -1;
@@ -5091,9 +5525,18 @@ async function applyAndSaveText(edit, file, document, was, expected, diskBefore,
       throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
     }
   } else {
-    // Already-dirty file: read saveBaseline FIRST, then verify parent chain, scope, admission, active editor,
-    // cancellation, version, and text with zero awaits before document.save().
-    saveBaseline = await safeReadDigestAsync(file.full);
+    // Already-dirty file: read saveBaseline FIRST (and note mixed disk EOLs at zero extra cost), then verify
+    // parent chain, scope, admission, active editor, cancellation, version, and text with zero awaits before save().
+    try {
+      const baseRaw = await readHandleBytesAsync(file.full);
+      saveBaseline = hashBytes(baseRaw);
+      if (ctx?._saveMeta && !ctx._saveMeta.diskMixedEol) {
+        const decodedBase = await decodeForDocument(document, baseRaw);
+        if (decodedBase !== null && hasMixedEol(decodedBase)) ctx._saveMeta.diskMixedEol = true;
+      }
+    } catch {
+      saveBaseline = undefined;
+    }
     if (ctx._checkParentAnchor && !(await ctx._checkParentAnchor())) {
       throw new UnsavedEdit(RESULTS.unsavedEdit(file.shown));
     }
@@ -6098,7 +6541,10 @@ function around(line, pattern) {
 function aroundLongMatches(lines, root, query, regex, caseSensitive) {
   // A model's regular expression is never run in JavaScript on a long line: ripgrep's engine is linear, JavaScript's
   // can backtrack for hours on a pattern like (a+)+b, with no way to stop it. Plain text is safe to look for.
-  const pattern = regex ? null : searchPattern(query, regex, caseSensitive);
+  const lineQuery = !regex && query.includes("\n")
+    ? (query.split(/\r?\n/).find((part) => part.length > 0) ?? query)
+    : query;
+  const pattern = regex ? null : searchPattern(lineQuery, regex, caseSensitive);
   if (!pattern) return lines.map((line) => line.replace(RG_OMITTED, "…"));
   /** @type {Map<string, string[] | null>} */
   const files = new Map();
@@ -6398,6 +6844,13 @@ function lineOf(/** @type {string} */ text, /** @type {number} */ index) {
   return text.slice(0, index).split("\n").length;
 }
 
+/** 1-based line and column for character offset `index` in `text`. @param {string} text @param {number} index */
+function lineColOf(text, index) {
+  const before = text.slice(0, index);
+  const lastNl = before.lastIndexOf("\n");
+  return { line: before.split("\n").length, col: index - lastNl };
+}
+
 /** The same lines with only trailing spaces differing, found exactly once: [start, length] or null. */
 /** Where old_text's lines match the file's, trailing spaces aside: the first line of each place (0-based). */
 function looseHits(/** @type {string} */ text, /** @type {string} */ old, /** @type {string} */ eol) {
@@ -6542,8 +6995,21 @@ function locate(/** @type {string} */ shown, /** @type {string} */ text, /** @ty
   const count = occurrences(text, old);
   if (count === 1) return { start: text.indexOf(old), length: old.length, replaced: replacement, note: "" };
   if (count > 1) {
-    const lines = positions(text, old).map((index) => lineOf(text, index));
-    throw new ToolError(RESULTS.manyMatches(count, shown, lines.slice(0, 10)), aroundPlaces(text, lines, eol, old.split(eol).length));
+    const hits = positions(text, old).map((index) => lineColOf(text, index));
+    /** @type {Map<number, number[]>} */
+    const byLine = new Map();
+    for (const { line, col } of hits) {
+      const cols = byLine.get(line);
+      if (cols) cols.push(col); else byLine.set(line, [col]);
+    }
+    const uniqueLines = [...byLine.keys()];
+    const places = uniqueLines.slice(0, 10).map((line) => {
+      const cols = /** @type {number[]} */ (byLine.get(line));
+      if (cols.length <= 1) return line;
+      const shownCols = cols.slice(0, 10).join(", ") + (cols.length > 10 ? ", …" : "");
+      return `${line} (columns ${shownCols})`;
+    });
+    throw new ToolError(RESULTS.manyMatches(count, shown, places), aroundPlaces(text, uniqueLines, eol, old.split(eol).length));
   }
   // old_text ending in a line break: match its lines, then take the break after them too.
   let lines = old;
@@ -6769,12 +7235,13 @@ function numbered(/** @type {string[]} */ lines, /** @type {number} */ from, /**
   return lines.slice(from, to).map((line, k) => `${from + k + 1}\t${line.length > 300 ? line.slice(0, 300) + "…" : line}`).join("\n");
 }
 
-/** old_text found in several places: the first few, a line either side of the match span, so the next try can add what's unique. */
+/** old_text found in several places: the first few unique lines, a line either side of the match span, so the next try can add what's unique. */
 function aroundPlaces(/** @type {string} */ text, /** @type {number[]} */ at, /** @type {string} */ eol, span = 1) {
   const lines = text.split(eol);
-  const limit = at.length <= 5 ? at.length : MISS_PLACES;
+  const unique = [...new Set(at)];
+  const limit = unique.length <= 5 ? unique.length : MISS_PLACES;
   const width = Math.max(1, Math.min(span, 6));
-  return at.slice(0, limit).map((line) => numbered(lines, Math.max(0, line - 2), Math.min(lines.length, line - 1 + width + 1))).join("\n…\n");
+  return unique.slice(0, limit).map((line) => numbered(lines, Math.max(0, line - 2), Math.min(lines.length, line - 1 + width + 1))).join("\n…\n");
 }
 
 /**

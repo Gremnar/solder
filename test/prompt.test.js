@@ -9,7 +9,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { ASK, brainToolDefinitions, TESTS, testSystem, RUN, runSystem, RULES, TOOLS, READ_ONLY, TEXTS, RESULTS, SUBAGENT, STARTERS, WORKFLOWS, SELECTION, TERMINAL, PREVIEW, SKILL, CONTEXT, PROBE, systemPrompt, toolDefinitions, timeNote, ASSIST, assistText } = require("../src/prompt.js");
 
-const PINNED = "81f52a4016745ea7";
+const PINNED = "dcb3336a8e6f7508";
 const { COORDINATION } = require("../src/prompt.js");
 
 /** Sample arguments for every text that's a function: name → a list of argument lists. */
@@ -23,14 +23,16 @@ const RESULT_SAMPLES = {
   unverified: [["a.js"], ["a.js", "initial stamp: read failed (EIO)"]], unsavedEdit: [["a.js"]], checkSave: [["a.js"]],
   signatureLeftOut: [[412, 520]], signatureInDiff: [[150]], error: [["E"]], noTool: [["nope"]], missing: [["a.js"]], isFolder: [["src"]], readFolder: [["src"]], tooLarge: [["a.bin", 21]],
   notText: [["a.bin"]], outlineHead: [["a.js", 412], ["b.js", 1]], outlineCapped: [[52]], noOutline: [["a.txt", 3]], notInFile: [["total", "a.js"]], definitions: [["total", 1], ["total", 3]],
-  references: [["total", 1, 1], ["total", 2, 1, 1], ["total", 1200, 9, 2]], referencesCapped: [[1100]], noLanguageHits: [["total"]], noHitsAtAll: [["total"]],
+  references: [["total", 1, 1], ["total", 2, 1, 1], ["total", 1200, 9, 2]], referencesCapped: [[1100]], noLanguageHits: [["total"], ["total", "client.ts"]], noHitsAtAll: [["total"], ["total", "client.ts"]],
+  reversedRange: [[4, 2]], otherOccurrences: [["countStars", "client.ts", 5, [1]], ["countStars", "client.ts", 5, [1, 2, 3]]],
+  mixedEolNormalized: [["CRLF"], ["LF"]], noNewProblems: [[""], ["base.ts"]],
   notGit: [["src"]], gitFailed: [["bad"]], noChanges: [[""], ["src"]], changedFiles: [[1, false], [7, true]], changedCapped: [[30]],
   chooseGit: [[["first", "second"]]], gitFolder: [["second"]],
   badRef: [["main"]], blameCapped: [[200]], noLog: [["", ""], ["src/a.js", "main"]], noBaseChanges: [["main", ""], ["main", "src"]], baseChanges: [["main", 1, false], ["main", 4, true]],
   newFiles: [[["a.js", "b.js"]]], unsaved: [[["a.js"]]], docsHits: [["pump", 1], ["pump", 10]], docsLoose: [[1, 6]],
   docsNoMatches: [["pump"]], docsBuilding: [[1234]], longLine: [[1, 250000, false], [14, 3400, true]], alsoDefined: [["parse", ["src/b.js 4", "lib/c.js 10"]]], readPart: [[1, 2000, 4100]], folderAgents: [["sub/AGENTS.md", "TEXT"]], skillRead: [["python_scripts", 0], ["big", 20000]], skillAgain: [["python_scripts"]],
   skillText: [["python_scripts", "WHEN", "TEXT"], ["bare", "", "TEXT"]], noMatches: [["q", ""], ["q", "*.py"]],
-  searchCapped: [[200]], noFiles: [["*.x"]], filesCapped: [[300]], manyMatches: [[3, "a.js", [4, 9, 12]]],
+  searchCapped: [[200]], noFiles: [["*.x"]], filesCapped: [[300]], manyMatches: [[3, "a.js", [4, 9, 12]], [2, "a.txt", ["1 (columns 1, 2)"]]],
   notFound: [["a.js", 0, 0, 0, 0], ["a.js", 28, 34, 2, 3], ["a.js", 5, 9, 1, 1]], nearby: [[["src/a.js", "lib/a.js"], true], [["src/a.ts"], false]],
   folderHas: [[["lib/", "a.js"], 2], [["a.js"], 150]], searchTimedOut: [[30]], searchIncomplete: [[30]], reindented: [["4 spaces", true], ["1 tab", false]], notApplied: [["a.js"]], edited: [["a.js", 1, 1, 5], ["a.js", 3, 0, 9]], searchAround: [["src/a.js", 3, 9]], searchAroundCapped: [[1], [12]], editedAll: [["a.js", 1, [4]], ["a.js", 14, [1, 2, 2, 9, 12, 13, 20, 21, 22, 30, 31, 40]]],
   written: [[true, "a.js", 1], [false, "b.js", 40]], newProblems: [["a.js", ["- line 3: X"], 0], ["a.js", ["- line 3: X"], 2]],
@@ -215,7 +217,7 @@ test("the notes read right", () => {
 // ================================================================ the Assist lane, pinned on its own
 
 /** The Assist lane's fingerprint: a change to its texts moves this one, never the Tool lane's (and the reverse). */
-const ASSIST_PINNED = "2e559376981e6d78";
+const ASSIST_PINNED = "c557047a73d2bec8";
 
 function assistEverything() {
   return {

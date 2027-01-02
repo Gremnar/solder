@@ -83,6 +83,81 @@ function patternMatchesCr(pattern) {
 }
 
 /**
+ * Whether a regex pattern requires at least one literal CR (not optional `?`, `*`, or `{0,...}`).
+ * Used in multiline JS search so `alpha\r?\ncafé` matches both LF and CRLF on normalized text while
+ * mandatory `alpha\r\ncafé` matches only CRLF on raw text.
+ * @param {string} pattern
+ */
+function patternRequiresCr(pattern) {
+  /** @param {number} pos */
+  const readAtom = (pos) => {
+    const ch = pattern[pos];
+    if (ch === "\r") return { next: pos + 1, isCr: true };
+    if (ch !== "\\") return { next: pos + 1, isCr: false };
+    if (pos + 1 >= pattern.length) return { next: pos + 1, isCr: false };
+    const esc = pattern[pos + 1];
+    if (esc === "r") return { next: pos + 2, isCr: true };
+    if (esc === "x" && /^0d/i.test(pattern.slice(pos + 2, pos + 4))) return { next: pos + 4, isCr: true };
+    if (esc === "u" && /^000d/i.test(pattern.slice(pos + 2, pos + 6))) return { next: pos + 6, isCr: true };
+    if (esc === "c" && (pattern[pos + 2] === "M" || pattern[pos + 2] === "m")) return { next: pos + 3, isCr: true };
+    return { next: pos + 2, isCr: false };
+  };
+  /** @param {number} pos */
+  const isOptionalQuantifier = (pos) => {
+    const q = pattern[pos];
+    if (q === "?" || q === "*") return true;
+    if (q === "{") return /^\{0(?:,\d*)?\}/.test(pattern.slice(pos));
+    return false;
+  };
+  for (let i = 0; i < pattern.length;) {
+    const ch = pattern[i];
+    if (ch === "[") {
+      i += 1;
+      const negated = pattern[i] === "^";
+      if (negated) i += 1;
+      let classHasCr = false;
+      let classHasNonCr = false;
+      while (i < pattern.length && pattern[i] !== "]") {
+        const first = readAtom(i);
+        i = first.next;
+        if (pattern[i] === "-" && i + 1 < pattern.length && pattern[i + 1] !== "]") {
+          const end = readAtom(i + 1);
+          i = end.next;
+          if (first.isCr && end.isCr) classHasCr = true;
+          else classHasNonCr = true;
+        } else if (first.isCr) {
+          classHasCr = true;
+        } else {
+          classHasNonCr = true;
+        }
+      }
+      if (i < pattern.length && pattern[i] === "]") i += 1;
+      if (!negated && classHasCr && !classHasNonCr && !isOptionalQuantifier(i)) return true;
+      continue;
+    }
+    const atom = readAtom(i);
+    if (atom.isCr && !isOptionalQuantifier(atom.next)) return true;
+    i = atom.next;
+  }
+  return false;
+}
+
+/**
+ * Map a character offset inside a buffer to its 0-based line index via binary search over line start offsets.
+ * @param {number[]} starts @param {number} offset
+ */
+function lineOfOffset(starts, offset) {
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (starts[mid] <= offset) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+/**
  * Split text into physical lines, keeping clean display text (no trailing CR) alongside
  * CR-terminated raw text for explicit-CR regex matching.
  * @param {string} text
@@ -106,13 +181,17 @@ function splitLines(text) {
  * Pure regex/substring search task (runs inside worker thread or fallback).
  * Uses bounded-concurrency async file reads so high-latency shares overlap RTT instead of stalling serially.
  * @param {{pattern: string, flags: string, items: {shown: string, file?: string, text?: string}[],
- *          one: boolean, countOnly: boolean, maxPerFile: number, maxLines: number, maxFound: number,
+ *          one: boolean, countOnly: boolean, multiline?: boolean, maxPerFile: number, maxLines: number, maxFound: number,
  *          maxFileBytes: number, deadlineMs: number}} p
  */
 async function runRegexSearch(p) {
+  const multiline = !!p.multiline;
+  const baseFlags = multiline ? (p.flags.includes("m") ? p.flags : p.flags + "m").replace(/g/g, "") : p.flags;
   let re;
+  let globalRe = null;
   try {
-    re = new RegExp(p.pattern, p.flags);
+    re = new RegExp(p.pattern, baseFlags);
+    if (multiline) globalRe = new RegExp(p.pattern, baseFlags + "g");
   } catch {
     return { badRegex: true, lines: [], busyFiles: [], timedOut: false };
   }
@@ -143,7 +222,7 @@ async function runRegexSearch(p) {
     } catch { return null; }
   };
 
-  const useRaw = patternMatchesCr(p.pattern);
+  const useRaw = multiline ? patternRequiresCr(p.pattern) : patternMatchesCr(p.pattern);
   for (let start = 0; start < p.items.length; start += CONCURRENCY) {
     if (Date.now() > deadline) { timedOut = true; break; }
     const batch = p.items.slice(start, start + CONCURRENCY);
@@ -154,6 +233,69 @@ async function runRegexSearch(p) {
       const text = texts[b];
       if (text === null) continue;
       const all = splitLines(text);
+      if (multiline && globalRe) {
+        if (!all.length) continue;
+        const buf = useRaw ? text : text.replace(/\r\n/g, "\n");
+        const lineStarts = [0];
+        for (let pos = 0; pos < buf.length; pos++) {
+          const ch = buf.charCodeAt(pos);
+          if (ch === 10) lineStarts.push(pos + 1);
+          else if (ch === 13) {
+            if (buf.charCodeAt(pos + 1) === 10) pos++;
+            lineStarts.push(pos + 1);
+          }
+        }
+        globalRe.lastIndex = 0;
+        let step = 0;
+        if (p.countOnly) {
+          let matching = 0;
+          /** @type {RegExpExecArray | null} */
+          let m;
+          while ((m = globalRe.exec(buf)) !== null) {
+            if ((++step & 255) === 0 && Date.now() > deadline) { timedOut = true; break; }
+            const startLine = lineOfOffset(lineStarts, m.index);
+            if (startLine < all.length) matching++;
+            if (m[0].length === 0) {
+              globalRe.lastIndex++;
+              if (globalRe.lastIndex > buf.length) break;
+            }
+          }
+          if (matching) lines.push(`${item.shown}:${matching}`);
+          if (timedOut || lines.length > p.maxFound) break;
+          continue;
+        }
+        let inFile = 0;
+        /** @type {Set<number>} */
+        const emitted = new Set();
+        /** @type {RegExpExecArray | null} */
+        let m;
+        while ((m = globalRe.exec(buf)) !== null) {
+          if ((++step & 255) === 0 && Date.now() > deadline) { timedOut = true; break; }
+          const startLine = lineOfOffset(lineStarts, m.index);
+          if (startLine < all.length) {
+            inFile++;
+            if (!p.one && inFile > p.maxPerFile) { busyFiles.push(item.shown); break; }
+            const endOffset = m[0].length > 0 ? m.index + m[0].length - 1 : m.index;
+            const endLine = Math.min(all.length - 1, lineOfOffset(lineStarts, endOffset));
+            for (let ln = startLine; ln <= endLine; ln++) {
+              if (emitted.has(ln)) continue;
+              emitted.add(ln);
+              if (lines.length <= p.maxLines) {
+                lines.push(`${item.shown}:${ln + 1}:${all[ln].clean.length > 300 ? aroundMatch(all[ln].clean, re) : all[ln].clean}`);
+              } else {
+                break;
+              }
+            }
+            if (lines.length > p.maxLines) break;
+          }
+          if (m[0].length === 0) {
+            globalRe.lastIndex++;
+            if (globalRe.lastIndex > buf.length) break;
+          }
+        }
+        if (timedOut || lines.length > p.maxLines) break;
+        continue;
+      }
       if (p.countOnly) {
         let matching = 0;
         for (let i = 0; i < all.length; i++) {

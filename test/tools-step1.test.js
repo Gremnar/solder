@@ -471,13 +471,13 @@ test("a kind of file nothing checks: said once a task for each file, so silence 
     assert.ok(next.output.endsWith(RESULTS.changeNotChecked("run.ps1")), "a new task: said again");
     for (const file of ["notes.md", "notes.txt"]) {
       const quiet = await tools.writeFile({ path: file, content: "b\n" }, task);
-      assert.ok(!/checked/.test(quiet.output) && !quiet.output.includes(RESULTS.noNewProblems), quiet.output);
+      assert.ok(!/checked/.test(quiet.output) && !quiet.output.includes(RESULTS.noNewProblems(file)), quiet.output);
     }
-    // Once its kind has reported problems somewhere, a clean check confirms "No new problems." explicitly.
+    // Once its kind has reported problems somewhere, a clean check confirms "No new problems in <file>." explicitly.
     report(path.join(ws, "run.ps1"), []);
     hooks.onTab = (file) => report(file, []);
     const known = await tools.editFile({ path: "run.ps1", old_text: "4", new_text: "5" }, { id: "c10", messages: [] });
-    assert.ok(!/checked/.test(known.output) && known.output.endsWith(RESULTS.noNewProblems), known.output);
+    assert.ok(!/checked/.test(known.output) && known.output.endsWith(RESULTS.noNewProblems("run.ps1")), known.output);
   } finally { done(); }
 });
 
@@ -536,10 +536,10 @@ test("at most 8 background tabs a reply; every one closed, even when the check f
     const settled = await tools.settleEdits("g2");
     assert.equal(opened.length, 8);
     assert.deepEqual(tabs, []);
-    // Only the 8 checked files get "No new problems."; unchecked overflow file f9.ts never claims it.
+    // Only the 8 checked files get "No new problems in <file>."; unchecked overflow file f9.ts never claims it.
     assert.deepEqual(settled.map((s) => s.path).sort(), opened.map((p) => path.basename(p)).sort());
     assert.ok(!settled.some((s) => s.path === "f9.ts"), "overflow file past MAX_CHECK_TABS does not falsely claim No new problems.");
-    assert.ok(settled.every((s) => s.text === RESULTS.noNewProblems));
+    assert.ok(settled.every((s) => s.text === RESULTS.noNewProblems(s.path)));
     // A check that throws: its tab is closed all the same.
     opened.length = 0;
     hooks.onTab = (file) => { hooks.onGet = () => { throw new Error("language service gone"); }; report(file, []); };
@@ -557,7 +557,7 @@ test("clean built-in code files confirm No new problems. even before any error o
     tabs.push({ input: { uri: uriOf(clean) }, isDirty: false });
     // No diagnostics ever fired (_diagnosed is empty, heard is false): CODE_FILE in a tab still confirms cleanly.
     const ok = await tools.editFile({ path: "clean.ts", old_text: "1", new_text: "2" }, chat);
-    assert.ok(ok.output.endsWith(RESULTS.noNewProblems), ok.output);
+    assert.ok(ok.output.endsWith(RESULTS.noNewProblems("clean.ts")), ok.output);
     // Duplicate identical error: file already has one "Cannot find name 'nope'.", edit adds a second identical one.
     report(clean, ["Cannot find name 'nope'."]);
     hooks.onSave = (file) => report(file, ["Cannot find name 'nope'.", "Cannot find name 'nope'."]);
@@ -612,16 +612,17 @@ test("Phase 6: references dedup beyond 100 & doc filter, problems file-only erro
   try {
     /** @type {any} */ (tools)._rg = null;
     const signal = AbortSignal.timeout(15_000);
-    // references: 105 LSP hits in big.js + doc mention in notes.md + 20 extra hits in extra.js -> deduped beyond 100, docs skipped, capped at 15 with (5 more).
+    // references: 105 LSP hits in big.js -> capped cleanly at 100 with (5 more left out...), and unrelated workspace text matches (notes.md, extra.js) are NOT appended when LSP succeeded.
     const bigPath = path.join(ws, "big.js");
     fs.writeFileSync(bigPath, Array.from({ length: 105 }, () => "mySym();").join("\n") + "\n");
     fs.writeFileSync(path.join(ws, "notes.md"), "mySym in markdown\n");
     fs.writeFileSync(path.join(ws, "extra.js"), Array.from({ length: 20 }, () => "// mySym here").join("\n") + "\n");
     const lspHits = Array.from({ length: 105 }, (_, i) => ({ uri: uriOf(bigPath), range: { start: { line: i, character: 0 } } }));
     const refs = await tools.references("mySym", lspHits, signal);
-    assert.ok(!refs.output.includes("notes.md"), "doc files skipped from alsoText when LSP answered");
-    assert.ok(!refs.output.includes("big.js:105:"), "LSP hit beyond 100 is not duplicated into alsoText");
-    assert.match(refs.output, /\(5 more\)$/, "extra text matches capped at 15 with (+N more)");
+    assert.ok(!refs.output.includes("notes.md"), "doc files not appended when LSP answered");
+    assert.ok(!refs.output.includes("extra.js"), "unrelated workspace text matches not appended when LSP answered");
+    assert.ok(!refs.output.includes("big.js:105:"), "LSP hit beyond 100 stays capped");
+    assert.match(refs.output, /\(5 more left out;/, "LSP hits past 100 report remaining count cleanly");
 
     // problems() workspace-wide filters non-file schemes and sorts errors before warnings before slicing to 100.
     const warnFile = path.join(ws, "warn.ts");
