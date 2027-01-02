@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.5 (2027-01-01)
+
+- **Approval notes preserved when approving.** Notes on `run`, `run_tests` and file approval cards now reach the model when you choose **Allow** or **Remember** where available, as well as **Decline**. Solder keeps the note whether the action succeeds or fails. It survives output trimming, compaction and Assist carry-over without duplication.
+- **CRLF-safe regular expression search.** Anchored patterns such as `^same$` now match CRLF and LF files the same way in both ripgrep and the JavaScript fallback. This works for single files and folders, including searches with context lines or files-only results. Patterns that explicitly require `\r` still match only where a carriage return is present.
+- **Clearer guidance when searches find no matches.** Empty results from `search`, `find_files` and documentation searches now explain how the pattern, case and search scope affect matches, so you can refine the query. Guidance about `.gitignore` and file-size exclusions now applies only to folder searches.
+
 ## 0.13.4 (2027-01-01)
 
 - **Faster reads, edits and searches on network drives.** Solder reads closed files in one asynchronous disk read without opening a VS Code editor buffer. Repeated reads and edits on mapped drives briefly reuse verified path and root checks. Clean edits to closed files handled by extensions no longer open hidden tabs to wait for diagnostics. The outline no longer treats symbol names as file paths, and fallback regular expression searches read files concurrently while keeping results in a consistent order.
