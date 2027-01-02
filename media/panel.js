@@ -207,7 +207,7 @@
     return String(text ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
-  const PATHLIKE = /^(?:[\w.-]+\/)*[\w.-]+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?|#L?\d+(?:[C:]\d+)?(?:-L?\d+(?:[C:]\d+)?)?)?$|^(?:[\w.-]+\/)+[\w.-]+(?::\d+(?::\d+)?|#L?\d+(?:[C:]\d+)?(?:-L?\d+(?:[C:]\d+)?)?)?$/i;
+  const PATHLIKE = /^(?:[\w.-]+\/)*[\w.-]+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L?\d+(?:[C:]\d+)?(?:-L?\d+(?:[C:]\d+)?)?)?$|^(?:[\w.-]+\/)+[\w.-]+(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L?\d+(?:[C:]\d+)?(?:-L?\d+(?:[C:]\d+)?)?)?$/i;
   const FILE_URL_RE = /^file:\/\/[^\x00-\x1f\s"'<>`]+$/i;
 
   /** Code block languages that are a shell's: their blocks get Paste in terminal. */
@@ -229,7 +229,7 @@
     if (/^(?:javascript|vbscript|data|command|vscode|vscode-insiders|blob|about|http|https|mailto|tel|sms|ftp|ftps|ssh|git|ws|wss|chrome|edge|ms-[a-z0-9-]+):/i.test(raw)) return false;
     if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) return false;
     if (/^[a-z][a-z0-9+.-]+:/i.test(raw)) {
-      return /^[a-z0-9._+-]+:\d+(?::\d+)?(?:#L?\d+(?:[C:]\d+)?(?:-L?\d+(?:[C:]\d+)?)?)?$/i.test(raw);
+      return /^[a-z0-9._+-]+:\d+(?::\d+)?(?:-\d+(?::\d+)?)?(?:#L?\d+(?:[C:]\d+)?(?:-L?\d+(?:[C:]\d+)?)?)?$/i.test(raw);
     }
     return true;
   }
@@ -237,6 +237,7 @@
   /** Split a path or `file://` link into `{ path, line?, column?, endLine?, endColumn? }`. @param {string} raw */
   function splitPathRef(raw) {
     let text = String(raw || "").trim();
+    const isFileUrl = /^file:/i.test(text);
     /** @type {number | undefined} */ let line;
     /** @type {number | undefined} */ let column;
     /** @type {number | undefined} */ let endLine;
@@ -252,16 +253,22 @@
         if (lm[3]) endLine = Number(lm[3]);
         if (lm[4]) endColumn = Number(lm[4]);
         text = text.slice(0, hashAt);
-      } else if (/^file:/i.test(text)) {
+      } else if (isFileUrl) {
         text = text.slice(0, hashAt);
       }
     }
+    if (isFileUrl) {
+      const qAt = text.indexOf("?");
+      if (qAt > 0) text = text.slice(0, qAt);
+    }
     if (line === undefined) {
-      const cm = /^(.+?):(\d+)(?::(\d+))?$/.exec(text);
+      const cm = /^(.+?):(\d+)(?::(\d+))?(?:-(\d+)(?::(\d+))?)?$/.exec(text);
       if (cm && !/^[a-z]$/i.test(cm[1]) && !/^file:\/+$/i.test(cm[1])) {
         text = cm[1];
         line = Number(cm[2]);
         if (cm[3]) column = Number(cm[3]);
+        if (cm[4]) endLine = Number(cm[4]);
+        if (cm[5]) endColumn = Number(cm[5]);
       }
     }
     return { path: text, line, column, endLine, endColumn };
@@ -5033,8 +5040,13 @@
       renderTranscript();
     } else if (d.path !== undefined) {
       event.preventDefault();
-      const ref = splitPathRef(String(d.path));
-      vscode.postMessage({ type: "openFile", path: ref.path, line: ref.line, column: ref.column, endLine: ref.endLine, endColumn: ref.endColumn });
+      const rawPath = String(d.path);
+      if (/^file:/i.test(rawPath.trim())) {
+        vscode.postMessage({ type: "openFile", path: rawPath });
+      } else {
+        const ref = splitPathRef(rawPath);
+        vscode.postMessage({ type: "openFile", path: ref.path, line: ref.line, column: ref.column, endLine: ref.endLine, endColumn: ref.endColumn });
+      }
     } else if (el.matches("pre .paste")) {
       const code = el.closest("pre")?.querySelector("code")?.textContent || "";
       vscode.postMessage({ type: "pasteInTerminal", text: code });

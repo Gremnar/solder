@@ -127,6 +127,46 @@ test("parseChatFileRef decodes Windows file:// URIs, spaces, fragments, and :lin
     { path: "src/app.js", line: 12, column: 3, endLine: undefined, endColumn: undefined, fromFileUrl: false }
   );
   assert.deepEqual(
+    parseChatFileRef("src/app.js:12-20"),
+    { path: "src/app.js", line: 12, column: undefined, endLine: 20, endColumn: undefined, fromFileUrl: false }
+  );
+  assert.deepEqual(
+    parseChatFileRef("app.js:12-20"),
+    { path: "app.js", line: 12, column: undefined, endLine: 20, endColumn: undefined, fromFileUrl: false }
+  );
+  assert.deepEqual(
+    parseChatFileRef("app.js:12:4-20:8"),
+    { path: "app.js", line: 12, column: 4, endLine: 20, endColumn: 8, fromFileUrl: false }
+  );
+  assert.deepEqual(
+    parseChatFileRef("C:\\Work\\app.js:12:4-20:8"),
+    { path: "C:\\Work\\app.js", line: 12, column: 4, endLine: 20, endColumn: 8, fromFileUrl: false }
+  );
+  assert.deepEqual(
+    parseChatFileRef("file:///C:/Work/app.js:12-20"),
+    { path: "C:\\Work\\app.js", line: 12, column: undefined, endLine: 20, endColumn: undefined, fromFileUrl: true }
+  );
+  assert.deepEqual(
+    parseChatFileRef("file:///C:/Work/app.js:12:4-20:8"),
+    { path: "C:\\Work\\app.js", line: 12, column: 4, endLine: 20, endColumn: 8, fromFileUrl: true }
+  );
+  assert.deepEqual(
+    parseChatFileRef("file:///C:/Work/app.js?v=1:12"),
+    { path: "C:\\Work\\app.js", line: undefined, column: undefined, endLine: undefined, endColumn: undefined, fromFileUrl: true }
+  );
+  assert.deepEqual(
+    parseChatFileRef("file:///C:/Work/app.js?time=12:15:4"),
+    { path: "C:\\Work\\app.js", line: undefined, column: undefined, endLine: undefined, endColumn: undefined, fromFileUrl: true }
+  );
+  assert.deepEqual(
+    parseChatFileRef("file:///C:/Work/app.js:12:4?v=1"),
+    { path: "C:\\Work\\app.js", line: 12, column: 4, endLine: undefined, endColumn: undefined, fromFileUrl: true }
+  );
+  assert.deepEqual(
+    parseChatFileRef("file:///C:/Work/app.js?v=1#L12C4"),
+    { path: "C:\\Work\\app.js", line: 12, column: 4, endLine: undefined, endColumn: undefined, fromFileUrl: true }
+  );
+  assert.deepEqual(
     parseChatFileRef("solder:help"),
     { path: "solder:help", line: undefined, column: undefined, endLine: undefined, endColumn: undefined, fromFileUrl: false }
   );
@@ -318,4 +358,168 @@ test("UNC file:// links inside a trusted workspace root open cleanly while sibli
   await panel.openFile("file://evil-host/share/secret.txt");
   assert.equal(shown.length, 2);
   assert.deepEqual(probedUntrusted, []);
+});
+
+test("colon ranges and numeric file:// query suffixes behave identically across openFile, pathAction open, and copyPath", { skip: process.platform !== "win32" }, async (t) => {
+  const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "solder-file-ranges-")));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const ws = path.join(tmp, "work");
+  fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+  const rootApp = path.join(ws, "app.js");
+  const nestedApp = path.join(ws, "src", "app.js");
+  fs.writeFileSync(rootApp, "const root = 1;\n");
+  fs.writeFileSync(nestedApp, "const nested = 1;\n");
+
+  const { fakeVscode, shown, getClip } = makeVscode([ws]);
+  const [{ SolderPanel }, { WorkspaceTools }] = requireWith(fakeVscode, ["../src/panel.js", "../src/tools.js"]);
+  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(tmp, "gs") }, subscriptions: [] }));
+  tools.roots = () => [ws];
+  tools.referenceFolders = () => [];
+
+  const panel = Object.create(SolderPanel.prototype);
+  panel.chat = { id: "c1" };
+  panel.tools = tools;
+  panel.useChat = () => {};
+
+  const nestedUrl = pathToFileURL(nestedApp).href;
+  const cases = [
+    { raw: "src/app.js:12-20", expectedPath: nestedApp, start: [11, 0], end: [19, 7] },
+    { raw: "app.js:12-20", expectedPath: rootApp, start: [11, 0], end: [19, 7] },
+    { raw: `${nestedApp}:12-20`, expectedPath: nestedApp, start: [11, 0], end: [19, 7] },
+    { raw: `${nestedUrl}:12-20`, expectedPath: nestedApp, start: [11, 0], end: [19, 7] },
+    { raw: "src/app.js:12:4-20:8", expectedPath: nestedApp, start: [11, 3], end: [19, 7] },
+    { raw: "app.js:12:4-20:8", expectedPath: rootApp, start: [11, 3], end: [19, 7] },
+    { raw: `${nestedApp}:12:4-20:8`, expectedPath: nestedApp, start: [11, 3], end: [19, 7] },
+    { raw: `${nestedUrl}:12:4-20:8`, expectedPath: nestedApp, start: [11, 3], end: [19, 7] },
+  ];
+  for (const c of cases) {
+    shown.length = 0;
+    await panel.openFile(c.raw);
+    await panel.pathAction("open", c.raw, c.raw);
+    assert.equal(shown.length, 2, c.raw);
+    for (const hit of shown) {
+      assert.equal(hit.fsPath.toLowerCase(), c.expectedPath.toLowerCase(), c.raw);
+      assert.deepEqual([hit.selection.start.line, hit.selection.start.character], c.start, c.raw);
+      assert.deepEqual([hit.selection.end.line, hit.selection.end.character], c.end, c.raw);
+    }
+    await panel.pathAction("copyPath", c.raw, c.raw);
+    assert.equal(getClip().toLowerCase(), c.expectedPath.toLowerCase(), `copyPath omits range for ${c.raw}`);
+  }
+
+  // Query suffixes with digits never become line/column targets; explicit positions before query or in hash still work.
+  const queryCases = [
+    { raw: `${nestedUrl}?v=1:12`, start: [0, 0] },
+    { raw: `${nestedUrl}?time=12:15:4`, start: [0, 0] },
+    { raw: `${nestedUrl}:12:4?v=1`, start: [11, 3] },
+    { raw: `${nestedUrl}?v=1#L12C4`, start: [11, 3] },
+  ];
+  for (const q of queryCases) {
+    shown.length = 0;
+    await panel.openFile(q.raw);
+    await panel.pathAction("open", q.raw, q.raw);
+    assert.equal(shown.length, 2, q.raw);
+    for (const hit of shown) {
+      assert.equal(hit.fsPath.toLowerCase(), nestedApp.toLowerCase(), q.raw);
+      assert.deepEqual([hit.selection.start.line, hit.selection.start.character], q.start, q.raw);
+    }
+  }
+});
+
+test("UNC spelling of a configured mapped-drive workspace root translates to the mapped drive while blocking sibling folders, shares, hosts, and unavailable mappings with zero probes", { skip: process.platform !== "win32" }, async (t) => {
+  const mappedRoot = "M:\\repo";
+  const mappedFile = "M:\\repo\\src\\app.js";
+  const nativeUncRoot = "\\\\server\\share\\repo";
+  const nativeUncFile = "\\\\server\\share\\repo\\src\\app.js";
+
+  const { fakeVscode, shown, getClip } = makeVscode([mappedRoot]);
+  const [{ SolderPanel }, { WorkspaceTools }] = requireWith(fakeVscode, ["../src/panel.js", "../src/tools.js"]);
+  const tools = new WorkspaceTools(/** @type {any} */ ({ globalStorageUri: { fsPath: path.join(os.tmpdir(), "solder-mapped-unc-test") }, subscriptions: [] }));
+  tools.roots = () => [mappedRoot];
+  tools.referenceFolders = () => [];
+
+  const panel = Object.create(SolderPanel.prototype);
+  panel.chat = { id: "c1" };
+  panel.tools = tools;
+  panel.useChat = () => {};
+
+  let mappingAvailable = true;
+  const probedDisallowed = /** @type {string[]} */ ([]);
+  const origExists = fs.existsSync, origLstat = fs.lstatSync, origReal = fs.realpathSync.native;
+  const isMapped = (/** @type {string} */ p) => {
+    const low = p.toLowerCase();
+    return low === mappedRoot.toLowerCase() || low.startsWith(mappedRoot.toLowerCase() + "\\");
+  };
+  const fakeStat = (/** @type {boolean} */ isFile) => ({
+    isSymbolicLink: () => false,
+    isDirectory: () => !isFile,
+    isFile: () => isFile,
+    size: 10,
+    dev: 1n,
+    ino: 1n,
+    birthtimeNs: 1n,
+  });
+
+  t.mock.method(fs, "existsSync", (/** @type {any} */ p) => {
+    const s = String(p);
+    if (/^[\\/]{2}/.test(s)) { probedDisallowed.push(`exists:${s}`); return false; }
+    if (isMapped(s)) return mappingAvailable && s.toLowerCase() === mappedFile.toLowerCase();
+    return origExists(p);
+  });
+  t.mock.method(fs, "lstatSync", (/** @type {any} */ p, /** @type {any} */ o) => {
+    const s = String(p);
+    if (/^[\\/]{2}/.test(s)) { probedDisallowed.push(`lstat:${s}`); return undefined; }
+    if (isMapped(s)) {
+      if (!mappingAvailable) return undefined;
+      return fakeStat(s.toLowerCase() === mappedFile.toLowerCase());
+    }
+    return origLstat(p, o);
+  });
+  t.mock.method(fs.realpathSync, "native", (/** @type {any} */ p, /** @type {any[]} */ ...r) => {
+    const s = String(p);
+    if (/^[\\/]{2}/.test(s)) { probedDisallowed.push(`real:${s}`); return s; }
+    if (isMapped(s)) {
+      if (!mappingAvailable) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      if (s.toLowerCase() === mappedRoot.toLowerCase()) return `\\\\?\\UNC\\server\\share\\repo`;
+      if (s.toLowerCase() === mappedFile.toLowerCase()) return `\\\\?\\UNC\\server\\share\\repo\\src\\app.js`;
+      return nativeUncRoot + s.slice(mappedRoot.length);
+    }
+    return origReal(p, ...r);
+  });
+
+  // Both two-slash and four-slash UNC spellings open at #L12C4 and translate to M:\repo\src\app.js without probing UNC directly.
+  await panel.openFile("file://server/share/repo/src/app.js#L12C4");
+  await panel.openFile("file:////server/share/repo/src/app.js#L12C4");
+  assert.equal(shown.length, 2);
+  for (const hit of shown) {
+    assert.equal(hit.fsPath.toLowerCase(), mappedFile.toLowerCase());
+    assert.equal(hit.selection.start.line, 11);
+    assert.equal(hit.selection.start.character, 3);
+  }
+  await panel.pathAction("copyPath", "file://server/share/repo/src/app.js#L12C4", "app.js");
+  assert.equal(getClip().toLowerCase(), mappedFile.toLowerCase());
+  assert.deepEqual(probedDisallowed, []);
+
+  // Sibling folders, prefix traps, traversal, other shares, and other hosts are refused with zero target probes.
+  for (const disallowed of [
+    "file://server/share/other/secret.txt",
+    "file://server/share/repo-evil/secret.txt",
+    "file://server/share/repo/../other/secret.txt",
+    "file://server/other-share/secret.txt",
+    "file://evil-host/share/secret.txt",
+  ]) {
+    await panel.openFile(disallowed);
+    await panel.pathAction("reveal", disallowed, "secret.txt");
+    await panel.pathAction("copyPath", disallowed, "secret.txt");
+  }
+  assert.equal(shown.length, 2);
+  assert.deepEqual(probedDisallowed, []);
+
+  // When the mapped drive is unavailable, UNC equivalents remain refused with zero UNC probes.
+  mappingAvailable = false;
+  await panel.openFile("file://server/share/repo/src/app.js#L12C4");
+  await panel.openFile("file:////server/share/repo/src/app.js#L12C4");
+  assert.equal(shown.length, 2);
+  assert.deepEqual(probedDisallowed, []);
+  void nativeUncFile;
 });

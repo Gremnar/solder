@@ -37,7 +37,7 @@ const { BrainService, validateBrainFolderOverlapAsync } = require("./brain-servi
 const { BrainWiki } = require("./brain-wiki.js");
 const { SavedKey, gatewayOf } = require("./key.js");
 const { netChanges } = require("./review.js");
-const { WorkspaceTools, TrashFailed, plainNames, ownFile, ownFileAsync, validGitRef, realPath, sameTargetPath, within } = require("./tools.js");
+const { WorkspaceTools, TrashFailed, plainNames, ownFile, ownFileAsync, validGitRef, realPath, normalizeRealPath, sameTargetPath, within } = require("./tools.js");
 const { SetupWizard } = require("./setup.js");
 const { SettingsScreen } = require("./settings.js");
 const { Log } = require("./log.js");
@@ -6398,7 +6398,9 @@ class SolderPanel {
   shownChatPath(file, parsed = undefined) {
     const ref = parsed || parseChatFileRef(file);
     this.useChat(this.chat);
-    const target = this.tools.resolve(ref.path);
+    const roots = typeof this.tools?.roots === "function" ? this.tools.roots() : [];
+    const mapped = mapUncToMappedRoot(ref.path, roots);
+    const target = this.tools.resolve(mapped);
     if (fs.existsSync(target.full)) return target;
     const scratch = this.chat?.id ? this.tools.scratchPath(this.chat.id) : "";
     if (!scratch || !fs.existsSync(scratch)) return target;
@@ -7211,6 +7213,55 @@ function parseLineFragment(hash) {
   return { line, column: posInt(m[2]), endLine: posInt(m[3]), endColumn: posInt(m[4]) };
 }
 
+/** Strip a trailing `:line`, `:line:col`, `:line-endLine`, or `:line:col-endLine:endCol` suffix. @param {string} text */
+function parseColonPosition(text) {
+  const cm = /^(.+?):(\d+)(?::(\d+))?(?:-(\d+)(?::(\d+))?)?$/.exec(text);
+  if (!cm || /^[a-z]$/i.test(cm[1]) || /^file:\/+$/i.test(cm[1])) return null;
+  const posInt = (/** @type {string | undefined} */ v) => {
+    const n = Number(v);
+    return Number.isSafeInteger(n) && n >= 1 ? n : undefined;
+  };
+  const line = posInt(cm[2]);
+  if (!line) return null;
+  return {
+    path: cm[1],
+    pos: { line, column: posInt(cm[3]), endLine: posInt(cm[4]), endColumn: posInt(cm[5]) },
+  };
+}
+
+/**
+ * If a chat link decoded to a UNC path (`\\server\share\...`) that sits strictly inside the verified native UNC
+ * identity of a configured mapped-drive workspace root (e.g. `M:\repo` -> `\\server\share\repo`), translate the
+ * contained suffix back to that mapped drive root before normal resolution. Never probes the requested UNC target
+ * itself; if a root's native mapping is unavailable, it is skipped and the UNC target remains refused.
+ * @param {string} given @param {string[]} roots
+ */
+function mapUncToMappedRoot(given, roots) {
+  if (process.platform !== "win32" || !/^[\\/]{2}[^\\/:]+[\\/][^\\/:]+/.test(given) || !Array.isArray(roots) || !roots.length) {
+    return given;
+  }
+  const uncFull = path.resolve(given);
+  if (!/^\\\\[^\\/:]+\\[^\\/:]+(?:\\.*)?$/i.test(uncFull)) return given;
+  if (roots.some((r) => /^[\\/]{2}/.test(r) && within(uncFull, r))) return given;
+  /** @type {{root: string, native: string} | null} */
+  let best = null;
+  for (const rawRoot of roots) {
+    const root = path.resolve(String(rawRoot || ""));
+    if (!/^[a-z]:\\/i.test(root)) continue;
+    let nativeRaw = "";
+    try { nativeRaw = fs.realpathSync.native(root); } catch { continue; }
+    const native = normalizeRealPath(nativeRaw);
+    if (!native || !/^\\\\[^\\/:]+\\[^\\/:]+(?:\\.*)?$/i.test(native)) continue;
+    if (!within(uncFull, native)) continue;
+    if (!best || native.length > best.native.length) best = { root, native };
+  }
+  if (!best) return given;
+  const rel = path.relative(best.native, uncFull);
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return given;
+  const translated = rel ? path.join(best.root, rel) : best.root;
+  return within(translated, best.root) ? translated : given;
+}
+
 /**
  * Parse a clickable chat file reference — workspace/local path, `solder:help`, or `file://` URI — into a clean
  * filesystem path plus optional 1-based line/column range. Rejects unsafe URI schemes (`javascript:`, `command:`,
@@ -7262,10 +7313,10 @@ function parseChatFileRef(raw, fallback = undefined) {
     if (/^[a-z]:$/i.test(fsPath) || /^[\\/]{2}[.?][\\/]/.test(fsPath)) throw new Error("Invalid Windows path");
     let pos = fragPos;
     if (!pos) {
-      const cm = /^(.+?):(\d+)(?::(\d+))?$/.exec(fsPath);
-      if (cm && !/^[a-z]$/i.test(cm[1])) {
-        fsPath = cm[1];
-        pos = { line: posInt(cm[2]), column: posInt(cm[3]), endLine: undefined, endColumn: undefined };
+      const colon = parseColonPosition(fsPath);
+      if (colon) {
+        fsPath = colon.path;
+        pos = colon.pos;
       }
     }
     if (/^[a-z]:$/i.test(fsPath)) throw new Error("Invalid Windows drive path");
@@ -7278,7 +7329,7 @@ function parseChatFileRef(raw, fallback = undefined) {
       throw new Error("Unsupported URI scheme");
     }
     if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) throw new Error("Unsupported URI scheme");
-    if (/^[a-z][a-z0-9+.-]+:/i.test(text) && !/^[a-z0-9._+-]+:\d+(?::\d+)?(?:#L?\d+(?:[C:]\d+)?(?:-L?\d+(?:[C:]\d+)?)?)?$/i.test(text)) {
+    if (/^[a-z][a-z0-9+.-]+:/i.test(text) && !/^[a-z0-9._+-]+:\d+(?::\d+)?(?:-\d+(?::\d+)?)?(?:#L?\d+(?:[C:]\d+)?(?:-L?\d+(?:[C:]\d+)?)?)?$/i.test(text)) {
       throw new Error("Unsupported URI scheme");
     }
   }
@@ -7294,10 +7345,10 @@ function parseChatFileRef(raw, fallback = undefined) {
     }
   }
   if (!pos) {
-    const cm = /^(.+?):(\d+)(?::(\d+))?$/.exec(text);
-    if (cm && !/^[a-z]$/i.test(cm[1])) {
-      text = cm[1];
-      pos = { line: posInt(cm[2]), column: posInt(cm[3]), endLine: undefined, endColumn: undefined };
+    const colon = parseColonPosition(text);
+    if (colon) {
+      text = colon.path;
+      pos = colon.pos;
     }
   }
   return { path: text, ...mergePos(pos), fromFileUrl: false };

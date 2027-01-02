@@ -50,19 +50,24 @@ test("a reply's text is escaped before any Markdown: tags, attributes and quotes
 test("unsafe URI schemes never become clickable links; valid paths and file:// links become safe path links", () => {
   const html = markdown(
     "[run](javascript:alert(1)) [cmd](command:workbench.action.terminal.new) [vs](vscode://file/C:/win.ini) "
-    + "[data](data:text/html,hi) [file](src/app.js:12) "
+    + "[data](data:text/html,hi) [file](src/app.js:12) [range](src/app.js:12-20) [base](app.js:12-20) [cols](app.js:12:4-20:8) "
     + "[Open state.txt](file:///C:/Users/alice/My%20Folder/state.txt#L12-L20) "
     + "[Spaced](<file:///C:/Users/alice/My Folder/state.txt>) "
-    + "and `file:///C:/Users/alice/state.txt:12:3` and `src/app.js:12:3` and `src/app.js#L12`."
+    + "and `file:///C:/Users/alice/state.txt:12:3` and `src/app.js:12:3` and `src/app.js:12-20` and `app.js:12:4-20:8` and `src/app.js#L12`."
   );
   assert.doesNotMatch(html, /href="(?:javascript|command|vscode|data):/i);
   assert.doesNotMatch(html, /data-path="(?:javascript|command|vscode|data):/i);
   assert.match(html, /^<p>run cmd vs data /);
   assert.match(html, /<a href="#" class="path-link" data-path="src\/app\.js:12"><code class="path">file<\/code><\/a>/);
+  assert.match(html, /<a href="#" class="path-link" data-path="src\/app\.js:12-20"><code class="path">range<\/code><\/a>/);
+  assert.match(html, /<a href="#" class="path-link" data-path="app\.js:12-20"><code class="path">base<\/code><\/a>/);
+  assert.match(html, /<a href="#" class="path-link" data-path="app\.js:12:4-20:8"><code class="path">cols<\/code><\/a>/);
   assert.match(html, /<a href="#" class="path-link" data-path="file:\/\/\/C:\/Users\/alice\/My%20Folder\/state\.txt#L12-L20"><code class="path">Open state\.txt<\/code><\/a>/);
   assert.match(html, /<a href="#" class="path-link" data-path="file:\/\/\/C:\/Users\/alice\/My Folder\/state\.txt"><code class="path">Spaced<\/code><\/a>/);
   assert.match(html, /<a href="#" class="path-link" data-path="file:\/\/\/C:\/Users\/alice\/state\.txt:12:3"><code class="path">file:\/\/\/C:\/Users\/alice\/state\.txt:12:3<\/code><\/a>/);
   assert.match(html, /<a href="#" class="path-link" data-path="src\/app\.js:12:3"><code class="path">src\/app\.js:12:3<\/code><\/a>/);
+  assert.match(html, /<a href="#" class="path-link" data-path="src\/app\.js:12-20"><code class="path">src\/app\.js:12-20<\/code><\/a>/);
+  assert.match(html, /<a href="#" class="path-link" data-path="app\.js:12:4-20:8"><code class="path">app\.js:12:4-20:8<\/code><\/a>/);
   assert.match(html, /<a href="#" class="path-link" data-path="src\/app\.js#L12"><code class="path">src\/app\.js#L12<\/code><\/a>/);
 
   assert.deepEqual({ ...panel.splitPathRef("file:///C:/Users/alice/state.txt#L12-L20") }, {
@@ -71,12 +76,59 @@ test("unsafe URI schemes never become clickable links; valid paths and file:// l
   assert.deepEqual({ ...panel.splitPathRef("file:///C:/Users/alice/state.txt:12:3") }, {
     path: "file:///C:/Users/alice/state.txt", line: 12, column: 3, endLine: undefined, endColumn: undefined,
   });
+  assert.deepEqual({ ...panel.splitPathRef("src/app.js:12-20") }, {
+    path: "src/app.js", line: 12, column: undefined, endLine: 20, endColumn: undefined,
+  });
+  assert.deepEqual({ ...panel.splitPathRef("app.js:12:4-20:8") }, {
+    path: "app.js", line: 12, column: 4, endLine: 20, endColumn: 8,
+  });
+  assert.deepEqual({ ...panel.splitPathRef("file:///C:/Users/alice/app.js?v=1:12") }, {
+    path: "file:///C:/Users/alice/app.js", line: undefined, column: undefined, endLine: undefined, endColumn: undefined,
+  });
+  assert.deepEqual({ ...panel.splitPathRef("file:///C:/Users/alice/app.js?time=12:15:4") }, {
+    path: "file:///C:/Users/alice/app.js", line: undefined, column: undefined, endLine: undefined, endColumn: undefined,
+  });
+  assert.deepEqual({ ...panel.splitPathRef("file:///C:/Users/alice/app.js:12:4?v=1") }, {
+    path: "file:///C:/Users/alice/app.js", line: 12, column: 4, endLine: undefined, endColumn: undefined,
+  });
+  assert.deepEqual({ ...panel.splitPathRef("file:///C:/Users/alice/app.js?v=1#L12C4") }, {
+    path: "file:///C:/Users/alice/app.js", line: 12, column: 4, endLine: undefined, endColumn: undefined,
+  });
   assert.deepEqual({ ...panel.splitPathRef("file:///C:/Users/alice/README.md#overview") }, {
     path: "file:///C:/Users/alice/README.md", line: undefined, column: undefined, endLine: undefined, endColumn: undefined,
   });
   assert.deepEqual({ ...panel.splitPathRef("docs/c#/notes.md") }, {
     path: "docs/c#/notes.md", line: undefined, column: undefined, endLine: undefined, endColumn: undefined,
   });
+
+  // Left-click handler forwards raw file:// URIs to host (ignoring numeric query suffixes) and splits colon ranges on paths.
+  const source = fs.readFileSync(path.join(__dirname, "..", "media", "panel.js"), "utf8");
+  /** @type {any[]} */ const posted = [];
+  /** @type {((e: any) => void) | null} */ let onClick = null;
+  const doc = element();
+  doc.addEventListener = (/** @type {string} */ name, /** @type {any} */ fn) => { if (name === "click") onClick = fn; };
+  const sb = /** @type {any} */ ({
+    document: doc,
+    acquireVsCodeApi: () => ({ postMessage: (/** @type {any} */ m) => posted.push(m), getState: () => null, setState() {} }),
+    setInterval: () => 0, setTimeout: () => 0, clearTimeout() {}, console, performance: { now: () => 0 },
+  });
+  sb.window = sb;
+  sb.window.addEventListener = () => {};
+  sb.window.matchMedia = () => ({ matches: true });
+  sb.window.innerHeight = 800;
+  vm.runInNewContext(source, sb, { filename: "panel.js" });
+  assert.ok(onClick);
+  const clickPath = (/** @type {string} */ p) => {
+    posted.length = 0;
+    const link = { dataset: { path: p }, matches: () => false };
+    /** @type {any} */ (onClick)({ target: { closest: (/** @type {string} */ sel) => sel.includes("[data-path]") ? link : null }, preventDefault() {} });
+    const msg = posted.find((m) => m.type === "openFile");
+    return msg ? { ...msg } : undefined;
+  };
+  assert.deepEqual(clickPath("file:///C:/Users/alice/app.js?v=1:12"), { type: "openFile", path: "file:///C:/Users/alice/app.js?v=1:12" });
+  assert.deepEqual(clickPath("file:///C:/Users/alice/app.js?time=12:15:4"), { type: "openFile", path: "file:///C:/Users/alice/app.js?time=12:15:4" });
+  assert.deepEqual(clickPath("src/app.js:12-20"), { type: "openFile", path: "src/app.js", line: 12, column: undefined, endLine: 20, endColumn: undefined });
+  assert.deepEqual(clickPath("app.js:12:4-20:8"), { type: "openFile", path: "app.js", line: 12, column: 4, endLine: 20, endColumn: 8 });
 });
 
 test("NUL characters in a reply don't break the renderer (they look like the inline-code placeholders)", () => {
