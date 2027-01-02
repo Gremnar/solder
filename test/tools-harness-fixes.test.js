@@ -488,28 +488,53 @@ test("06: closed mixed-EOL edit preserves unrelated line endings, BOM, Undo and 
 test("P1-1, P1-2, P2-3 & P3-11: Review->Undo mixed-EOL fidelity, EOL-only undoStatus, lossy round-trip refusal, and closed mixed .ts diagnostics", async () => {
   const { ws, tools, done } = workspace("mixed-review-fidelity");
   try {
-    // P1-1 & P2-3: Closed mixed.ts gets background TypeScript diagnostics on Edit #1 and Edit #2 while keeping // second\n intact,
-    // AND Review -> Undo (with clean target tab open) restores exact original mixed-EOL bytes!
+    // P1-1 & P2-3: Closed mixed.ts loads an actual TextDocument before background TypeScript diagnostics on Edit #1 and Edit #2
+    // while keeping // second\n intact, AND Review -> Undo (with clean target tab open) restores exact original mixed-EOL bytes!
     const tsPath = path.join(ws, "mixed.ts");
     const tsOrig = 'export const a: number = 1;\r\n// second\n// third\r\n// fourth';
     fs.writeFileSync(tsPath, tsOrig, "utf8");
     hooks.onTab = (full) => {
       if (full === tsPath) {
-        const disk = fs.readFileSync(full, "utf8");
-        report(full, disk.includes('"type error"') ? ["Type 'string' is not assignable to type 'number'."] : []);
+        // Mirror real VS Code: TypeScript only diagnoses when a TextDocument is actually loaded in textDocuments!
+        const loaded = docs.find((d) => d.uri.fsPath.toLowerCase() === full.toLowerCase());
+        if (!loaded) return;
+        const text = loaded.getText();
+        report(full, text.includes('"type error"') ? ["Type 'string' is not assignable to type 'number'."] : []);
       }
     };
     const edit1 = await tools.editFile({ path: "mixed.ts", old_text: "= 1", new_text: '= "type error"' }, chat);
-    assert.match(edit1.output, /Type 'string' is not assignable to type 'number'/, "P2-3: closed mixed-EOL .ts reports TS error");
+    assert.match(edit1.output, /Type 'string' is not assignable to type 'number'/, "P2-3: closed mixed-EOL .ts loads doc and reports TS error");
     assert.equal(fs.readFileSync(tsPath, "utf8"), 'export const a: number = "type error";\r\n// second\n// third\r\n// fourth');
     assert.equal(edit1.change.rawBackup, true);
     assert.ok(fs.readFileSync(edit1.change.backup).equals(Buffer.from(tsOrig, "utf8")), "P1-2: backup stores exact raw bytes");
 
-    // Simulate lingering clean doc left behind after background diagnostic tab closed, then Edit #2 still stays byte-safe!
-    openDoc(tsPath, { eol: 2 }); // lingering clean doc in textDocuments, NOT in tabs
+    // Simulate lingering clean doc left behind after background diagnostic tab closed, then Edit #2 still stays byte-safe
+    // AND syncs its text on disk change so TypeScript sees the fixed text!
+    const lingering = docs.find((d) => d.uri.fsPath.toLowerCase() === tsPath.toLowerCase()) || openDoc(tsPath, { eol: 2 });
+    hooks.onTab = (full) => {
+      if (full === tsPath) {
+        lingering._text = fs.readFileSync(full, "utf8");
+        report(full, lingering.getText().includes('"type error"') ? ["Type 'string' is not assignable to type 'number'."] : []);
+      }
+    };
     const edit2 = await tools.editFile({ path: "mixed.ts", old_text: '= "type error"', new_text: "= 2" }, chat);
     assert.ok(edit2.output.endsWith(" No new problems in mixed.ts."), edit2.output);
     assert.equal(fs.readFileSync(tsPath, "utf8"), "export const a: number = 2;\r\n// second\n// third\r\n// fourth", "P2-3: subsequent edit stays byte-safe");
+
+    // P2-3 negative guard: if openTextDocument fails for a closed mixed-EOL .ts file, NEVER emit a false "No new problems".
+    const unloadablePath = path.join(ws, "unloadable.ts");
+    fs.writeFileSync(unloadablePath, "export const b: number = 1;\r\n// two\n// three\r\n", "utf8");
+    const origOpenTextDoc = vscodeStub.workspace.openTextDocument;
+    vscodeStub.workspace.openTextDocument = async (/** @type {any} */ u) => {
+      if (String(u?.fsPath || u).toLowerCase() === unloadablePath.toLowerCase()) throw new Error("load failed");
+      return origOpenTextDoc(u);
+    };
+    try {
+      const noDocEdit = await tools.editFile({ path: "unloadable.ts", old_text: "= 1", new_text: '= "broken"' }, chat);
+      assert.ok(!/No new problems/.test(noDocEdit.output), `P2-3: must withhold clean claim when document fails to load: ${noDocEdit.output}`);
+    } finally {
+      vscodeStub.workspace.openTextDocument = origOpenTextDoc;
+    }
 
     // Simulate Review opening a clean tab on mixed.ts, then Undo restores exact bytes (// second\n stays LF!).
     tabs.push({ input: { uri: uriOf(tsPath) }, isDirty: false });
@@ -701,6 +726,40 @@ for (const [label, rgPath] of ENGINES) {
       assert.equal(lfOnlyRx.output, "sub/lf.txt (2)", `P2-7 (${label}): alpha\\ncafé regex matches LF only`);
       const crlfClassRx = await tools.run("search", { query: "alpha[\\r\\n]{2}café", regex: true, path: "sub", files_only: true }, /** @type {any} */ ({ chat, signal }));
       assert.equal(crlfClassRx.output, "sub/crlf.txt (2)", `P2-7 (${label}): alpha[\\r\\n]{2}café matches CRLF only`);
+
+      // 6b. P2-2: Multiline ^ and $ anchors treat \r\n as an atomic line boundary (never matching between \r and \n)
+      // across single-file, directory, and files_only modes in both engines.
+      fs.mkdirSync(path.join(ws, "anchors"));
+      fs.writeFileSync(path.join(ws, "anchors", "crlf-none.txt"), "first\r\nsecond\r\n");
+      fs.writeFileSync(path.join(ws, "anchors", "crlf-blank.txt"), "first\r\n\r\nsecond\r\n");
+      fs.writeFileSync(path.join(ws, "anchors", "lf-blank.txt"), "first\n\nsecond\n");
+      fs.writeFileSync(path.join(ws, "anchors", "controls.txt"), "same\r\nother \r\nother\r\n");
+      // Absent blank line on CRLF: ^\r?\n -> 0 matches in single-file and files_only.
+      const noBlankOne = await tools.run("search", { query: "^\\r?\\n", regex: true, path: "anchors/crlf-none.txt" }, /** @type {any} */ ({ chat, signal }));
+      assert.match(noBlankOne.output, /No matches/, `P2-2 (${label}) single-file ^\\r?\\n on CRLF without blank line`);
+      const noBlankFiles = await tools.run("search", { query: "^\\r?\\n", regex: true, path: "anchors/crlf-none.txt", files_only: true }, /** @type {any} */ ({ chat, signal }));
+      assert.match(noBlankFiles.output, /No matches/, `P2-2 (${label}) files_only ^\\r?\\n on CRLF without blank line`);
+      // Real blank line on CRLF: ^\r?\n -> line 2 only in single-file, directory, and files_only.
+      const oneBlankOne = await tools.run("search", { query: "^\\r?\\n", regex: true, path: "anchors/crlf-blank.txt" }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(oneBlankOne.output, "anchors/crlf-blank.txt:2:", `P2-2 (${label}) single-file ^\\r?\\n on CRLF with one blank line`);
+      const oneBlankDir = await tools.run("search", { query: "^\\r?\\n", regex: true, path: "anchors" }, /** @type {any} */ ({ chat, signal }));
+      assert.deepEqual(oneBlankDir.output.split("\n").sort(), ["anchors/crlf-blank.txt:2:", "anchors/lf-blank.txt:2:"], `P2-2 (${label}) dir ^\\r?\\n`);
+      const oneBlankDirFiles = await tools.run("search", { query: "^\\r?\\n", regex: true, path: "anchors", files_only: true }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(oneBlankDirFiles.output, "anchors/crlf-blank.txt (1)\nanchors/lf-blank.txt (1)", `P2-2 (${label}) dir files_only ^\\r?\\n`);
+      // Mid-CRLF $ blocked: ^first\r?\nsecond\r$ -> 0 matches; ^first\r?\nsecond$ -> lines 1-2.
+      const midCrDollar = await tools.run("search", { query: "^first\\r?\\nsecond\\r$", regex: true, path: "anchors/crlf-none.txt" }, /** @type {any} */ ({ chat, signal }));
+      assert.match(midCrDollar.output, /No matches/, `P2-2 (${label}) ^first\\r?\\nsecond\\r$ never matches mid-CRLF`);
+      const midCrDollarDir = await tools.run("search", { query: "^first\\r?\\nsecond\\r$", regex: true, path: "anchors", files_only: true }, /** @type {any} */ ({ chat, signal }));
+      assert.match(midCrDollarDir.output, /No matches/, `P2-2 (${label}) dir files_only ^first\\r?\\nsecond\\r$`);
+      const crlfAnchored = await tools.run("search", { query: "^first\\r?\\nsecond$", regex: true, path: "anchors/crlf-none.txt" }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(crlfAnchored.output, "anchors/crlf-none.txt:1:first\nanchors/crlf-none.txt:2:second", `P2-2 (${label}) ^first\\r?\\nsecond$ matches CRLF lines 1-2`);
+      // Controls: ^same$, same\r, ^same$|^other[\r ].
+      const ctrlSame = await tools.run("search", { query: "^same$", regex: true, path: "anchors/controls.txt" }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(ctrlSame.output, "anchors/controls.txt:1:same", `P2-2 (${label}) ^same$ control`);
+      const ctrlSameCr = await tools.run("search", { query: "same\\r", regex: true, path: "anchors/controls.txt" }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(ctrlSameCr.output, "anchors/controls.txt:1:same", `P2-2 (${label}) same\\r control`);
+      const ctrlAlt = await tools.run("search", { query: "^same$|^other[\\r ]", regex: true, path: "anchors/controls.txt" }, /** @type {any} */ ({ chat, signal }));
+      assert.equal(ctrlAlt.output, "anchors/controls.txt:1:same\nanchors/controls.txt:2:other ", `P2-2 (${label}) ^same$|^other[\\r ] control`);
 
       // 7. P2-6: Negated newline classes (a[^\n], a[^\r\n]) stay single-line and count matching lines (2, not 6/61).
       fs.writeFileSync(path.join(ws, "sub", "neg.txt"), "aa aa aa\r\naa aa aa\n");

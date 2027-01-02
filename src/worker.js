@@ -83,11 +83,14 @@ function patternMatchesCr(pattern) {
 }
 
 /**
- * Rewrite unescaped `$` end-of-line anchors outside character classes to `(?=\r?$)` so JS multiline regexes
- * match ripgrep `-U --crlf` end-of-line anchor semantics on raw CRLF/LF text without normalizing bytes.
+ * Rewrite unescaped `^` and `$` anchors outside character classes so JS raw-text multiline regexes
+ * treat `\r\n` as a single atomic line boundary (matching ripgrep `-U --crlf` without normalizing bytes):
+ * - `^` matches start of buffer, after `\n`, or after bare `\r` not followed by `\n` (never between `\r` and `\n`).
+ * - `$` matches end of buffer, before `\r`, or before bare `\n` not preceded by `\r` (never between `\r` and `\n`).
+ * Must be compiled WITHOUT the JS `m` flag so inner `^` and `$` remain buffer-start / buffer-end anchors.
  * @param {string} pattern
  */
-function crlfEndAnchors(pattern) {
+function crlfMultilineAnchors(pattern) {
   let out = "";
   let inClass = false;
   let classStart = false;
@@ -112,8 +115,12 @@ function crlfEndAnchors(pattern) {
       classStart = true;
       continue;
     }
+    if (ch === "^") {
+      out += "(?:^|(?<=\\n)|(?<=\\r)(?!\\n))";
+      continue;
+    }
     if (ch === "$") {
-      out += "(?=\\r?$)";
+      out += "(?:$|(?=\\r)|(?<!\\r)(?=\\n))";
       continue;
     }
     out += ch;
@@ -165,13 +172,14 @@ function splitLines(text) {
  */
 async function runRegexSearch(p) {
   const multiline = !!p.multiline;
-  const baseFlags = multiline ? (p.flags.includes("m") ? p.flags : p.flags + "m").replace(/g/g, "") : p.flags;
-  const multilinePattern = multiline ? crlfEndAnchors(p.pattern) : p.pattern;
+  const baseFlags = p.flags.replace(/g/g, "");
+  const multilineFlags = baseFlags.replace(/m/g, "") + "g";
+  const multilinePattern = multiline ? crlfMultilineAnchors(p.pattern) : p.pattern;
   let re;
   let globalRe = null;
   try {
     re = new RegExp(p.pattern, baseFlags);
-    if (multiline) globalRe = new RegExp(multilinePattern, baseFlags + "g");
+    if (multiline) globalRe = new RegExp(multilinePattern, multilineFlags);
   } catch {
     return { badRegex: true, lines: [], busyFiles: [], timedOut: false };
   }

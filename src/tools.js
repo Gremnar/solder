@@ -3904,31 +3904,35 @@ class WorkspaceTools {
 
   /**
    * Wait until this file's diagnostics change (and a moment more), or `ms` pass.
-   * @param {any} file @param {number} ms @returns {Promise<boolean>} whether they changed
+   * @param {any} file @param {number} ms @param {string} [language] @param {AbortSignal} [signal] @returns {Promise<boolean>} whether they changed
    */
-  diagnosticsFor(file, ms, language = "") {
+  diagnosticsFor(file, ms, language = "", signal = undefined) {
+    if (signal?.aborted) return Promise.resolve(false);
     const started = Date.now();
     return new Promise((resolve) => {
       let heard = false, after = 0, settled = false;
       /** The full wait, and the pause after a first change for more to come. @type {ReturnType<typeof setTimeout> | undefined} */
       let timer, pause;
-      const done = () => {
+      const done = (aborted = false) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         clearTimeout(pause);
         listener.dispose();
-        if (language) this.timedDiagnostics(language, heard ? after : -1, ms);
-        resolve(heard);
+        signal?.removeEventListener("abort", onAbort);
+        if (language && !aborted) this.timedDiagnostics(language, heard ? after : -1, ms);
+        resolve(aborted ? false : heard);
       };
+      const onAbort = () => done(true);
+      signal?.addEventListener("abort", onAbort, { once: true });
       const listener = vscode.languages.onDidChangeDiagnostics((event) => {
         if (!heard && event.uris.some((uri) => uri.fsPath.toLowerCase() === file.full.toLowerCase())) {
           heard = true;
           after = Date.now() - started;
-          pause = setTimeout(done, this.waits.settle);
+          pause = setTimeout(() => done(false), this.waits.settle);
         }
       });
-      timer = setTimeout(done, ms);
+      timer = setTimeout(() => done(false), ms);
     });
   }
 
@@ -4020,32 +4024,83 @@ class WorkspaceTools {
       // Files past MAX_CHECK_TABS or silent closed extension-backed files skip waiting (and never falsely claim "No new problems.").
       const overflow = (checkable && !wasOpen && !tab) || (isExtOnly && !wasOpen && !reports);
       const { cold, unknown, edit, short } = this.waits;
-      const tabWait = isCode ? (reports ? cold : (!doc ? edit : unknown)) : Math.min(cold, 600);
+      const tabWait = isCode ? (reports ? cold : unknown) : Math.min(cold, 600);
       const openWait = reports ? (isCode ? edit : Math.min(edit, 600)) : short;
       const ms = overflow ? 0 : tab ? tabWait : openWait;
-      return { ...entry, language, tab, bgClosed: (!doc || wasBgClosed) && isCode, checked: wasOpen, ms };
+      const ac = ms > 0 ? new AbortController() : null;
+      return { ...entry, doc, language, tab, bgClosed: (!doc || wasBgClosed) && isCode, checked: wasOpen, ms, ac, reloadedAfterOpen: false };
     });
-    // Listening first, then the tabs: problems reported as a tab opens aren't missed.
-    const heard = plans.map((plan) => plan.ms > 0 ? this.diagnosticsFor(plan.file, plan.ms, plan.language) : Promise.resolve(false));
+    // Listening first, then loading/opening tabs: problems reported as a document or tab opens aren't missed.
+    const heard = plans.map((plan) => plan.ms > 0 ? this.diagnosticsFor(plan.file, plan.ms, plan.language, plan.ac?.signal) : Promise.resolve(false));
     /** @type {{file: any, bgClosed: boolean}[]} */
     const opened = [];
+    /** @type {Set<string>} */
+    const bgLoaded = new Set();
     try {
       for (const plan of plans) {
-        if (plan.tab && await openInBackground(plan.file)) {
+        if (!plan.tab) continue;
+        // Ensure an actual TextDocument is loaded (vscode.open with background:true creates a lazy tab without
+        // loading the document when the file was edited directly on disk as closed mixed-EOL bytes).
+        let loadedDoc = plan.doc;
+        if (!loadedDoc || loadedDoc.isClosed) {
+          try { loadedDoc = await vscode.workspace.openTextDocument(plan.file.uri); }
+          catch { loadedDoc = undefined; }
+        }
+        if (!loadedDoc || loadedDoc.isClosed || !sameEditorPath(loadedDoc.uri.fsPath, plan.file.full)) {
+          plan.ac?.abort();
+          continue;
+        }
+        if (plan.bgClosed) bgLoaded.add(plan.file.full.toLowerCase());
+        plan.language = loadedDoc.languageId || plan.language;
+        if (await openInBackground(plan.file)) {
           opened.push({ file: plan.file, bgClosed: plan.bgClosed });
-          plan.checked = true;
+          let current = true;
+          if (plan.bgClosed && typeof loadedDoc.getText === "function") {
+            let diskText = null;
+            try { diskText = decodeText(await readHandleBytesAsync(plan.file.full)); } catch { diskText = null; }
+            if (diskText === null) {
+              current = false;
+            } else {
+              const want = hash(diskText);
+              let docNow = loadedDoc;
+              let waited = 0;
+              while (!docNow.isClosed && hash(docNow.getText()) !== want && waited < 500) {
+                await new Promise((r) => setTimeout(r, 25));
+                waited += 25;
+                docNow = this.openTarget(plan.file.full) || docNow;
+              }
+              current = !docNow.isClosed && hash(docNow.getText()) === want;
+              if (current && waited > 0) plan.reloadedAfterOpen = true;
+            }
+          }
+          if (current) plan.checked = true;
+          else plan.ac?.abort();
+        } else {
+          plan.ac?.abort();
         }
       }
       const changed = await Promise.all(heard);
+      // If a lingering background doc reloaded from disk after the tab opened, wait once for post-reload diagnostics.
+      for (let i = 0; i < plans.length; i++) {
+        if (plans[i].reloadedAfterOpen && plans[i].checked) {
+          const afterReload = await this.diagnosticsFor(plans[i].file, this.waits.edit, plans[i].language);
+          changed[i] = changed[i] || afterReload;
+        }
+      }
       // Read before the tabs close (a closed file's problems may be cleared).
       return plans.map((plan, index) => this.errorsAfter(plan, changed[index]));
     } finally {
       const bgSet = (this._root || this)._bgClosedMixed;
       for (const item of opened) {
         await closeTab(item.file);
-        if (item.bgClosed && bgSet && !shownInEditor(item.file.full)) {
-          if (bgSet.size > 200) bgSet.clear();
-          bgSet.add(item.file.full.toLowerCase());
+        if (item.bgClosed) bgLoaded.add(item.file.full.toLowerCase());
+      }
+      if (bgSet) {
+        for (const key of bgLoaded) {
+          if (!shownInEditor(key)) {
+            if (bgSet.size > 200) bgSet.clear();
+            bgSet.add(key);
+          }
         }
       }
     }

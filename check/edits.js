@@ -248,6 +248,35 @@ async function main() {
   check("E: an edit that breaks a .ts file with no tab is reported", /notDefinedAnywhere/.test(e1.output) && /wasn't checked before your change/.test(e1.output), e1.output);
   check("E: ... and the editor in view is still the one that was", vscode.window.activeTextEditor?.document.fileName.toLowerCase() === file.toLowerCase(), vscode.window.activeTextEditor?.document.fileName);
 
+  // E2. A closed mixed-EOL .ts file edited directly on disk: loads its TextDocument for TypeScript diagnostics,
+  // reports a real line-1 type error (never falsely claiming clean), keeps mixed EOLs byte-for-byte across edits,
+  // and Review -> Undo restores exact original bytes.
+  const mixedTs = path.join(ws, "mixed-closed.ts");
+  const mixedOrig = "export const a: number = 1;\r\n// second\n// third\r\n// fourth";
+  fs.writeFileSync(mixedTs, mixedOrig, "utf8");
+  const { result: e2Bad } = await checkTabs("E2", () => tools.run("edit_file", { path: "mixed-closed.ts", old_text: "= 1;", new_text: '= "type error";' }, { chat, signal: AbortSignal.timeout(30000) }));
+  const mixedAfterBad = fs.readFileSync(mixedTs, "utf8");
+  check("E2: closed mixed-EOL .ts edit reports line-1 TS type error and preserves mixed EOLs",
+    /line 1:.*not assignable/i.test(e2Bad.output) && !/No new problems/.test(e2Bad.output)
+    && mixedAfterBad === 'export const a: number = "type error";\r\n// second\n// third\r\n// fourth',
+    JSON.stringify({ output: e2Bad.output, disk: mixedAfterBad }));
+  const { result: e2Fix } = await checkTabs("E2b", () => tools.run("edit_file", { path: "mixed-closed.ts", old_text: '= "type error";', new_text: "= 2;" }, { chat, signal: AbortSignal.timeout(30000) }));
+  const mixedAfterFix = fs.readFileSync(mixedTs, "utf8");
+  check("E2: follow-up closed mixed-EOL .ts edit reports clean and preserves mixed EOLs",
+    e2Fix.output.endsWith(" No new problems in mixed-closed.ts.")
+    && mixedAfterFix === "export const a: number = 2;\r\n// second\n// third\r\n// fourth",
+    JSON.stringify({ output: e2Fix.output, disk: mixedAfterFix }));
+  await tools.review(e2Fix.change);
+  const reviewStatus = tools.undoStatus(e2Fix.change);
+  await tools.undo(e2Fix.change);
+  await tools.undo(e2Bad.change);
+  const mixedRestored = fs.readFileSync(mixedTs, "utf8");
+  check("E2: Review -> Undo restores exact original mixed-EOL bytes",
+    reviewStatus === "" && mixedRestored === mixedOrig,
+    JSON.stringify({ reviewStatus, disk: mixedRestored }));
+  await vscode.commands.executeCommand("workbench.action.closeAllEditors");
+  await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(file), { preview: false });
+
   // F. One reply that edits a file and writes another: neither waits for its own check; the reply's check settles
   // both once, in background tabs that are closed again.
   fs.writeFileSync(path.join(ws, "f1.ts"), "export const f: number = 1;\n");
