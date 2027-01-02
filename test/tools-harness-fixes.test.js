@@ -509,17 +509,78 @@ test("P1-1, P1-2, P2-3 & P3-11: Review->Undo mixed-EOL fidelity, EOL-only undoSt
     assert.ok(fs.readFileSync(edit1.change.backup).equals(Buffer.from(tsOrig, "utf8")), "P1-2: backup stores exact raw bytes");
 
     // Simulate lingering clean doc left behind after background diagnostic tab closed, then Edit #2 still stays byte-safe
-    // AND syncs its text on disk change so TypeScript sees the fixed text!
+    // AND syncs its real `text` field on disk change so TypeScript sees the fixed text!
     const lingering = docs.find((d) => d.uri.fsPath.toLowerCase() === tsPath.toLowerCase()) || openDoc(tsPath, { eol: 2 });
     hooks.onTab = (full) => {
       if (full === tsPath) {
-        lingering._text = fs.readFileSync(full, "utf8");
+        lingering.text = fs.readFileSync(full, "utf8");
         report(full, lingering.getText().includes('"type error"') ? ["Type 'string' is not assignable to type 'number'."] : []);
       }
     };
     const edit2 = await tools.editFile({ path: "mixed.ts", old_text: '= "type error"', new_text: "= 2" }, chat);
     assert.ok(edit2.output.endsWith(" No new problems in mixed.ts."), edit2.output);
     assert.equal(fs.readFileSync(tsPath, "utf8"), "export const a: number = 2;\r\n// second\n// third\r\n// fourth", "P2-3: subsequent edit stays byte-safe");
+
+    // Empty editor area auto-activation: when no activeTextEditor exists, VS Code activates the diagnostic tab;
+    // Solder closes the clean diagnostic-only tab so a follow-up edit stays byte-safe.
+    const emptyPath = path.join(ws, "empty-editor.ts");
+    const emptyOrig = "export const e: number = 1;\r\n// keep-lf\n// third\r\n";
+    fs.writeFileSync(emptyPath, emptyOrig, "utf8");
+    const origExec = vscodeStub.commands.executeCommand;
+    vscodeStub.window.activeTextEditor = undefined;
+    vscodeStub.commands.executeCommand = async (/** @type {string} */ id, /** @type {any} */ uri, /** @type {any} */ pos) => {
+      if (id === "vscode.open" && uri.fsPath.toLowerCase() === emptyPath.toLowerCase()) {
+        const wasEmpty = !vscodeStub.window.activeTextEditor;
+        tabs.push({ input: { uri: uriOf(uri.fsPath) }, isDirty: false, isActive: wasEmpty });
+        if (wasEmpty) vscodeStub.window.activeTextEditor = { document: { uri: uriOf(uri.fsPath) } };
+        setTimeout(() => {
+          const d = docs.find((x) => x.uri.fsPath.toLowerCase() === emptyPath.toLowerCase());
+          if (d) d.text = fs.readFileSync(emptyPath, "utf8");
+          report(emptyPath, []);
+        }, 5);
+        return undefined;
+      }
+      return origExec(id, uri, pos);
+    };
+    try {
+      const e1 = await tools.editFile({ path: "empty-editor.ts", old_text: "= 1", new_text: "= 2" }, chat);
+      assert.equal(tabs.length, 0, "auto-activated diagnostic tab is closed when editor area started empty");
+      vscodeStub.window.activeTextEditor = undefined;
+      const e2 = await tools.editFile({ path: "empty-editor.ts", old_text: "= 2", new_text: "= 3" }, chat);
+      assert.ok(!e2.output.includes("normalized mixed line endings"), e2.output);
+      assert.equal(fs.readFileSync(emptyPath, "utf8"), "export const e: number = 3;\r\n// keep-lf\n// third\r\n");
+      await tools.undo(e2.change);
+      await tools.undo(e1.change);
+      assert.equal(fs.readFileSync(emptyPath, "utf8"), emptyOrig, "two successive Undos restore exact bytes");
+    } finally {
+      vscodeStub.commands.executeCommand = origExec;
+      vscodeStub.window.activeTextEditor = undefined;
+    }
+
+    // Stale lingering doc + early empty diagnostic event: freshness failure MUST override early `heard=true` and withhold clean claim!
+    const stalePath = path.join(ws, "stale-early.ts");
+    fs.writeFileSync(stalePath, "export const s: number = 1;\r\n// lf\n// end\r\n", "utf8");
+    const staleDoc = openDoc(stalePath, { text: "export const s: number = 1;\r\n// lf\r\n// end\r\n", eol: 2 });
+    tools._bgClosedMixed.add(stalePath.toLowerCase());
+    hooks.onTab = (full) => {
+      if (full === stalePath) {
+        // Emit early empty diagnostic event while staleDoc.text is NEVER refreshed to the edited text!
+        report(full, []);
+      }
+    };
+    const staleEdit = await tools.editFile({ path: "stale-early.ts", old_text: "= 1", new_text: '= "still broken"' }, chat);
+    assert.ok(!/No new problems/.test(staleEdit.output), `stale doc must override early heard event and withhold clean claim: ${staleEdit.output}`);
+    assert.equal(staleDoc.text, "export const s: number = 1;\r\n// lf\r\n// end\r\n");
+
+    // Cold unprimed closed CODE_FILE timing out silently (!heard, !_diagnosed.has(lang)) MUST withhold "No new problems"!
+    const coldWs = workspace("cold-unprimed-timeout");
+    try {
+      const coldPath = path.join(coldWs.ws, "cold.ts");
+      fs.writeFileSync(coldPath, "export const c: number = 1;\r\n// lf\n// end\r\n", "utf8");
+      hooks.onTab = null; // never emits diagnostics (simulating slow/unprimed tsserver timeout)
+      const coldRes = await coldWs.tools.editFile({ path: "cold.ts", old_text: "= 1", new_text: '= "broken"' }, chat);
+      assert.ok(!/No new problems/.test(coldRes.output), `cold unprimed timeout must withhold clean claim: ${coldRes.output}`);
+    } finally { coldWs.done(); }
 
     // P2-3 negative guard: if openTextDocument fails for a closed mixed-EOL .ts file, NEVER emit a false "No new problems".
     const unloadablePath = path.join(ws, "unloadable.ts");

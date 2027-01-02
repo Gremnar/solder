@@ -3857,10 +3857,15 @@ class WorkspaceTools {
       const doc = await vscode.workspace.openTextDocument(file.uri).then((d) => d, () => null);
       const reports = !!doc && this._diagnosed.has(doc.languageId);
       const waiting = this.diagnosticsFor(file, wasOpen ? this.waits.problems : reports ? this.waits.cold : this.waits.unknown);
-      const tab = wasOpen || !doc ? null : await openInBackground(file);
+      const bg = wasOpen || !doc ? null : await openInBackground(file);
+      const tab = bg?.opened ?? false;
       const heard = await waiting;
       list = [[file.uri, vscode.languages.getDiagnostics(file.uri)]];
-      if (tab) await closeTab(file);
+      if (bg?.opened) {
+        const canForce = bg.autoActivated && !bg.touched() && !this.dirty(file.full);
+        bg.dispose();
+        await closeTab(file, canForce);
+      }
       // A clean file reports nothing (VS Code says nothing when an empty list stays empty), so silence is
       // "no problems" only where this kind of file does get checked.
       if (!wasOpen && !heard && !list[0][1].length) {
@@ -3903,37 +3908,69 @@ class WorkspaceTools {
   }
 
   /**
+   * Prepare a diagnostics listener BEFORE loading/opening a document or tab, then start its timeout clock AFTER
+   * load/open succeeds so startup/IO latency never eats the wait budget. Calling `abort()` overrides any earlier
+   * event and resolves `false` immediately without recording timing stats.
+   * @param {any} file @param {number} ms @param {string} [language]
+   * @returns {{promise: Promise<boolean>, start: (lang?: string) => void, abort: () => void}}
+   */
+  watchDiagnostics(file, ms, language = "") {
+    let heard = false, started = 0, after = 0, settled = false, timerStarted = false, aborted = false;
+    let activeLang = language;
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer, pause;
+    /** @type {(value: boolean) => void} */
+    let finish = () => {};
+    let listener = { dispose() {} };
+    const done = (isAbort = false) => {
+      if (settled) return;
+      settled = true;
+      if (isAbort) aborted = true;
+      clearTimeout(timer);
+      clearTimeout(pause);
+      listener.dispose();
+      if (activeLang && !aborted && timerStarted) this.timedDiagnostics(activeLang, heard ? after : -1, ms);
+      finish(aborted ? false : heard);
+    };
+    const promise = new Promise((resolve) => { finish = resolve; });
+    listener = vscode.languages.onDidChangeDiagnostics((event) => {
+      if (!heard && event.uris.some((uri) => uri.fsPath.toLowerCase() === file.full.toLowerCase())) {
+        heard = true;
+        after = started ? Date.now() - started : 0;
+        if (timerStarted) pause = setTimeout(() => done(false), this.waits.settle);
+      }
+    });
+    return {
+      promise,
+      start: (lang) => {
+        if (lang) activeLang = lang;
+        if (settled || timerStarted) return;
+        timerStarted = true;
+        started = Date.now();
+        if (heard) {
+          pause = setTimeout(() => done(false), this.waits.settle);
+        } else {
+          timer = setTimeout(() => done(false), ms);
+        }
+      },
+      abort: () => {
+        aborted = true;
+        done(true);
+      },
+    };
+  }
+
+  /**
    * Wait until this file's diagnostics change (and a moment more), or `ms` pass.
    * @param {any} file @param {number} ms @param {string} [language] @param {AbortSignal} [signal] @returns {Promise<boolean>} whether they changed
    */
   diagnosticsFor(file, ms, language = "", signal = undefined) {
     if (signal?.aborted) return Promise.resolve(false);
-    const started = Date.now();
-    return new Promise((resolve) => {
-      let heard = false, after = 0, settled = false;
-      /** The full wait, and the pause after a first change for more to come. @type {ReturnType<typeof setTimeout> | undefined} */
-      let timer, pause;
-      const done = (aborted = false) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        clearTimeout(pause);
-        listener.dispose();
-        signal?.removeEventListener("abort", onAbort);
-        if (language && !aborted) this.timedDiagnostics(language, heard ? after : -1, ms);
-        resolve(aborted ? false : heard);
-      };
-      const onAbort = () => done(true);
-      signal?.addEventListener("abort", onAbort, { once: true });
-      const listener = vscode.languages.onDidChangeDiagnostics((event) => {
-        if (!heard && event.uris.some((uri) => uri.fsPath.toLowerCase() === file.full.toLowerCase())) {
-          heard = true;
-          after = Date.now() - started;
-          pause = setTimeout(() => done(false), this.waits.settle);
-        }
-      });
-      timer = setTimeout(() => done(false), ms);
-    });
+    const watcher = this.watchDiagnostics(file, ms, language);
+    const onAbort = () => watcher.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    watcher.start(language);
+    return watcher.promise.finally(() => signal?.removeEventListener("abort", onAbort));
   }
 
   /** One problems check after a save, for Copy diagnostics: its first change after `after` ms, or (-1) none in `ms`.
@@ -4023,21 +4060,30 @@ class WorkspaceTools {
       if (tab) tabs++;
       // Files past MAX_CHECK_TABS or silent closed extension-backed files skip waiting (and never falsely claim "No new problems.").
       const overflow = (checkable && !wasOpen && !tab) || (isExtOnly && !wasOpen && !reports);
-      const { cold, unknown, edit, short } = this.waits;
-      const tabWait = isCode ? (reports ? cold : unknown) : Math.min(cold, 600);
+      const { cold, edit, short } = this.waits;
+      // Built-in CODE_FILEs (.ts/.js/etc.) get full cold startup wait when opened in a background tab so a cold
+      // language server can boot (resolving immediately once diagnostics arrive); silent closed .ps1 stays overflow=true (0 ms).
+      const tabWait = isCode ? cold : Math.min(cold, 600);
       const openWait = reports ? (isCode ? edit : Math.min(edit, 600)) : short;
       const ms = overflow ? 0 : tab ? tabWait : openWait;
-      const ac = ms > 0 ? new AbortController() : null;
-      return { ...entry, doc, language, tab, bgClosed: (!doc || wasBgClosed) && isCode, checked: wasOpen, ms, ac, reloadedAfterOpen: false };
+      return { ...entry, doc, language, isCode, tab, bgClosed: (!doc || wasBgClosed) && isCode, checked: wasOpen, ms, aborted: false, reloadedAfterOpen: false };
     });
-    // Listening first, then loading/opening tabs: problems reported as a document or tab opens aren't missed.
-    const heard = plans.map((plan) => plan.ms > 0 ? this.diagnosticsFor(plan.file, plan.ms, plan.language, plan.ac?.signal) : Promise.resolve(false));
-    /** @type {{file: any, bgClosed: boolean}[]} */
+    // Attach listeners first so early events during document/tab load aren't missed, but start background-tab
+    // wait timers only AFTER openTextDocument + openInBackground finish.
+    const watchers = plans.map((plan) => {
+      if (plan.ms <= 0) return null;
+      const w = this.watchDiagnostics(plan.file, plan.ms, plan.language);
+      if (!plan.tab) w.start(plan.language);
+      return w;
+    });
+    /** @type {{file: any, bgClosed: boolean, bg: {opened: boolean, autoActivated: boolean, touched: () => boolean, dispose: () => void}}[]} */
     const opened = [];
     /** @type {Set<string>} */
     const bgLoaded = new Set();
     try {
-      for (const plan of plans) {
+      for (let i = 0; i < plans.length; i++) {
+        const plan = plans[i];
+        const watcher = watchers[i];
         if (!plan.tab) continue;
         // Ensure an actual TextDocument is loaded (vscode.open with background:true creates a lazy tab without
         // loading the document when the file was edited directly on disk as closed mixed-EOL bytes).
@@ -4047,13 +4093,15 @@ class WorkspaceTools {
           catch { loadedDoc = undefined; }
         }
         if (!loadedDoc || loadedDoc.isClosed || !sameEditorPath(loadedDoc.uri.fsPath, plan.file.full)) {
-          plan.ac?.abort();
+          plan.aborted = true;
+          watcher?.abort();
           continue;
         }
         if (plan.bgClosed) bgLoaded.add(plan.file.full.toLowerCase());
         plan.language = loadedDoc.languageId || plan.language;
-        if (await openInBackground(plan.file)) {
-          opened.push({ file: plan.file, bgClosed: plan.bgClosed });
+        const bg = await openInBackground(plan.file);
+        if (bg.opened) {
+          opened.push({ file: plan.file, bgClosed: plan.bgClosed, bg });
           let current = true;
           if (plan.bgClosed && typeof loadedDoc.getText === "function") {
             let diskText = null;
@@ -4073,26 +4121,52 @@ class WorkspaceTools {
               if (current && waited > 0) plan.reloadedAfterOpen = true;
             }
           }
-          if (current) plan.checked = true;
-          else plan.ac?.abort();
+          if (current) {
+            plan.checked = true;
+            watcher?.start(plan.language);
+          } else {
+            plan.aborted = true;
+            plan.checked = false;
+            watcher?.abort();
+          }
         } else {
-          plan.ac?.abort();
+          plan.aborted = true;
+          watcher?.abort();
         }
       }
-      const changed = await Promise.all(heard);
+      const changed = await Promise.all(watchers.map((w) => w ? w.promise : Promise.resolve(false)));
       // If a lingering background doc reloaded from disk after the tab opened, wait once for post-reload diagnostics.
       for (let i = 0; i < plans.length; i++) {
+        if (plans[i].aborted) {
+          changed[i] = false;
+          plans[i].checked = false;
+          continue;
+        }
         if (plans[i].reloadedAfterOpen && plans[i].checked) {
           const afterReload = await this.diagnosticsFor(plans[i].file, this.waits.edit, plans[i].language);
           changed[i] = changed[i] || afterReload;
         }
+        // Never falsely claim "No new problems" for a cold background-opened tab when the language server has
+        // never reported any diagnostic in this session and timed out silently.
+        if (plans[i].tab && !changed[i] && !this._diagnosed.has(plans[i].language)) {
+          plans[i].checked = false;
+        }
       }
       // Read before the tabs close (a closed file's problems may be cleared).
-      return plans.map((plan, index) => this.errorsAfter(plan, changed[index]));
+      return plans.map((plan, index) => this.errorsAfter(plan, plan.aborted ? false : changed[index]));
     } finally {
+      for (const w of watchers) w?.abort();
       const bgSet = (this._root || this)._bgClosedMixed;
-      for (const item of opened) {
-        await closeTab(item.file);
+      // Snapshot user-touch state and dispose listeners before closing tabs so closing one tab doesn't trigger
+      // active-editor events for another. Close inactive tabs before any auto-activated tab.
+      const toClose = opened.map((item) => {
+        const force = item.bg.autoActivated && !item.bg.touched() && !this.dirty(item.file.full);
+        item.bg.dispose();
+        return { file: item.file, bgClosed: item.bgClosed, force };
+      });
+      toClose.sort((a, b) => Number(a.force) - Number(b.force));
+      for (const item of toClose) {
+        await closeTab(item.file, item.force);
         if (item.bgClosed) bgLoaded.add(item.file.full.toLowerCase());
       }
       if (bgSet) {
@@ -4109,10 +4183,11 @@ class WorkspaceTools {
   /**
    * A changed file's errors the change brought (all of them, said so, when it wasn't checked before); or, where
    * nothing has ever reported problems in its kind of file, that it wasn't checked, so silence isn't read as none.
-   * @param {{file: any, before: {keys: Map<string, number>, checked: boolean}, task: string, language: string, checked?: boolean}} plan
+   * @param {{file: any, before: {keys: Map<string, number>, checked: boolean}, task: string, language: string, checked?: boolean, aborted?: boolean}} plan
    * @param {boolean} heard whether its problems changed during the check
    */
   errorsAfter(plan, heard) {
+    if (plan.aborted) return { text: "", summary: "" };
     const { file, before } = plan;
     const remaining = new Map(before.keys);
     const fresh = [];
@@ -5820,24 +5895,65 @@ function stripSignatureBlock(text) {
 /** Whether a file is shown in an editor tab (not just opened by Solder in the background). @param {string} full */
 /**
  * Open a file in a tab without bringing it forward (the editor in view and the cursor stay where they are). Pinned,
- * so it doesn't replace a preview tab. False when VS Code wouldn't, or brought it forward anyway (then it's closed).
- * @param {any} file @returns {Promise<boolean>}
+ * so it doesn't replace a preview tab. When no editor was open before, VS Code activates the only tab automatically:
+ * track whether the user interacts with it so cleanup can close a clean diagnostic-only tab without touching user tabs.
+ * @param {any} file @returns {Promise<{opened: boolean, autoActivated: boolean, touched: () => boolean, dispose: () => void}>}
  */
 async function openInBackground(file) {
+  const noop = { opened: false, autoActivated: false, touched: () => false, dispose: () => {} };
+  const key = file.full.toLowerCase();
   const before = vscode.window.activeTextEditor;
+  const hadTab = shownInEditor(file.full);
   try { await vscode.commands.executeCommand("vscode.open", file.uri, { background: true, preview: false, preserveFocus: true }); }
-  catch { return false; }
+  catch { return noop; }
   const now = vscode.window.activeTextEditor;
-  if (before && now && now !== before && now.document.uri.fsPath.toLowerCase() === file.full.toLowerCase()) {
+  const activatedSelf = !!now && now.document.uri.fsPath.toLowerCase() === key;
+  if (before && now && now !== before && activatedSelf) {
     await closeTab(file, true); // this VS Code ignored "background": put the view back as it was
-    return false;
+    return noop;
   }
-  return shownInEditor(file.full);
+  if (!shownInEditor(file.full)) return noop;
+  // Empty editor area: VS Code activates the newly created tab automatically even with background:true.
+  const autoActivated = !before && !hadTab && (activatedSelf || tabIsActive(file.full));
+  let userTouched = false;
+  /** @type {{dispose: () => void}[]} */
+  const subs = [];
+  if (autoActivated) {
+    const onActive = vscode.window.onDidChangeActiveTextEditor?.((ed) => {
+      if (ed && ed.document?.uri?.fsPath?.toLowerCase() !== key) userTouched = true;
+    });
+    const onSel = vscode.window.onDidChangeTextEditorSelection?.((ev) => {
+      if (ev.textEditor?.document?.uri?.fsPath?.toLowerCase() === key && ev.kind) userTouched = true;
+    });
+    const onDoc = vscode.workspace.onDidChangeTextDocument?.((ev) => {
+      if (ev.document?.isDirty && ev.document?.uri?.fsPath?.toLowerCase() === key) userTouched = true;
+    });
+    if (onActive) subs.push(onActive);
+    if (onSel) subs.push(onSel);
+    if (onDoc) subs.push(onDoc);
+  }
+  return {
+    opened: true,
+    autoActivated,
+    touched: () => userTouched,
+    dispose: () => { for (const s of subs) try { s.dispose(); } catch { /* ignore */ } },
+  };
+}
+
+/** Whether a file currently has an active tab in any editor group. @param {string} full */
+function tabIsActive(full) {
+  const key = full.toLowerCase();
+  return (vscode.window?.tabGroups?.all ?? []).some((group) => group.tabs.some((tab) => {
+    const uri = /** @type {any} */ (tab.input)?.uri;
+    return !!uri && uri.scheme === "file" && uri.fsPath.toLowerCase() === key && !!tab.isActive;
+  }));
 }
 
 /** Close the tabs Solder opened on a file for a check (one with unsaved changes, or one the user activated, stays). @param {any} file @param {boolean} [force] */
 async function closeTab(file, force = false) {
   const key = file.full.toLowerCase();
+  const doc = vscode.workspace.textDocuments.find((d) => d.uri.scheme === "file" && d.uri.fsPath.toLowerCase() === key);
+  if (doc?.isDirty) return;
   const tabs = vscode.window.tabGroups.all.flatMap((group) => group.tabs).filter((tab) => {
     const uri = /** @type {any} */ (tab.input)?.uri;
     return !!uri && uri.scheme === "file" && uri.fsPath.toLowerCase() === key && !tab.isDirty && (force || !tab.isActive);

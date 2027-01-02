@@ -25,6 +25,55 @@ async function main() {
   const ws = vscode.workspace.workspaceFolders[0].uri.fsPath;
   const tools = new WorkspaceTools({ globalStorageUri: vscode.Uri.file(path.join(T, "gs")), subscriptions: [] });
   const chat = { id: "c1", messages: [] };
+  // 0. Fresh cold host with all editors closed (TypeScript never primed yet):
+  //    - Closed mixed-EOL .ts edit catches the cold line-1 type error (never falsely claiming clean) and closes
+  //      the auto-activated diagnostic tab so the editor area stays empty.
+  //    - Follow-up closed mixed-EOL .ts edit stays byte-safe (no EOL normalization), confirms clean, and closes tab.
+  //    - Review -> two successive Undos restore exact original mixed-EOL bytes.
+  //    - Silent closed mixed-EOL .ps1 opens zero tabs and zero documents while preserving exact bytes.
+  {
+    await vscode.commands.executeCommand("workbench.action.closeAllEditors");
+    const coldTs = path.join(ws, "cold-mixed.ts");
+    const coldOrig = "export const a: number = 1;\r\n// second\n// third\r\n// fourth";
+    fs.writeFileSync(coldTs, coldOrig, "utf8");
+    const coldBad = await tools.run("edit_file", { path: "cold-mixed.ts", old_text: "= 1;", new_text: '= "type error";' }, { chat, signal: AbortSignal.timeout(30000) });
+    const coldBadDisk = fs.readFileSync(coldTs, "utf8");
+    const tabsAfterBad = vscode.window.tabGroups.all.flatMap((g) => g.tabs).length;
+    check("0 (cold empty-editor mixed .ts): catches cold line-1 TS type error, keeps mixed EOLs, and closes diagnostic tab",
+      /line 1:.*not assignable/i.test(coldBad.output) && !/No new problems/.test(coldBad.output)
+      && coldBadDisk === 'export const a: number = "type error";\r\n// second\n// third\r\n// fourth'
+      && tabsAfterBad === 0,
+      JSON.stringify({ output: coldBad.output, disk: coldBadDisk, tabsAfterBad }));
+    const coldFix = await tools.run("edit_file", { path: "cold-mixed.ts", old_text: '= "type error";', new_text: "= 2;" }, { chat, signal: AbortSignal.timeout(30000) });
+    const coldFixDisk = fs.readFileSync(coldTs, "utf8");
+    const tabsAfterFix = vscode.window.tabGroups.all.flatMap((g) => g.tabs).length;
+    check("0 (cold empty-editor mixed .ts): follow-up edit stays byte-safe, confirms clean, and closes diagnostic tab",
+      coldFix.output.endsWith(" No new problems in cold-mixed.ts.") && !/normalized mixed line endings/i.test(coldFix.output)
+      && coldFixDisk === "export const a: number = 2;\r\n// second\n// third\r\n// fourth"
+      && tabsAfterFix === 0,
+      JSON.stringify({ output: coldFix.output, disk: coldFixDisk, tabsAfterFix }));
+    await tools.review(coldFix.change);
+    const revStatus = tools.undoStatus(coldFix.change);
+    await tools.undo(coldFix.change);
+    await tools.undo(coldBad.change);
+    const coldRestored = fs.readFileSync(coldTs, "utf8");
+    check("0 (cold empty-editor mixed .ts): Review -> two successive Undos restore exact original bytes",
+      revStatus === "" && coldRestored === coldOrig,
+      JSON.stringify({ revStatus, disk: coldRestored }));
+    await vscode.commands.executeCommand("workbench.action.closeAllEditors");
+    const coldPs = path.join(ws, "cold-silent.ps1");
+    const psOrig = "Write-Host 1\r\n# second\nWrite-Host 3\r\n";
+    fs.writeFileSync(coldPs, psOrig, "utf8");
+    const t0 = Date.now();
+    const psEdit = await tools.run("edit_file", { path: "cold-silent.ps1", old_text: "Write-Host 3", new_text: "Write-Host 4" }, { chat, signal: AbortSignal.timeout(30000) });
+    const psMs = Date.now() - t0;
+    const psLoaded = vscode.workspace.textDocuments.some((d) => d.uri.fsPath.toLowerCase() === coldPs.toLowerCase());
+    const psTabsNow = vscode.window.tabGroups.all.flatMap((g) => g.tabs).length;
+    check("0 (cold silent mixed .ps1): opens zero docs/tabs, stays fast, and preserves mixed EOLs",
+      !psEdit.failed && !psLoaded && psTabsNow === 0 && psMs < 500
+      && fs.readFileSync(coldPs, "utf8") === "Write-Host 1\r\n# second\nWrite-Host 4\r\n",
+      JSON.stringify({ psMs, psLoaded, psTabsNow, output: psEdit.output }));
+  }
   const lf = path.join(ws, "line-endings.txt");
   fs.writeFileSync(lf, "one\ntwo\n");
   const docLF = await vscode.workspace.openTextDocument(vscode.Uri.file(lf));
