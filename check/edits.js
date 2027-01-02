@@ -117,6 +117,12 @@ async function main() {
     });
     check("0b (cursor-move then switch-away): preserves interacted-with inactive tab",
       rMoveSwitch.acted && rMoveSwitch.count === 1, JSON.stringify(rMoveSwitch));
+    const rSwitchBack = await runInteractCase("switch-back", "interact-switchback.ts", async () => {
+      await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(vscode.Uri.file(interactNotes)), { preview: false });
+      await vscode.commands.executeCommand("workbench.action.previousEditor");
+    });
+    check("0b (switch to notes and back without cursor move): preserves reselected active tab",
+      rSwitchBack.acted && rSwitchBack.count === 1, JSON.stringify(rSwitchBack));
   }
   const lf = path.join(ws, "line-endings.txt");
   fs.writeFileSync(lf, "one\ntwo\n");

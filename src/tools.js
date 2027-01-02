@@ -5924,9 +5924,18 @@ async function openInBackground(file) {
   if (!openedTab) return noop;
   // Empty editor area: VS Code activates the newly created tab automatically even with background:true.
   const autoActivated = !before && !hadTab && (activatedSelf || !!openedTab.isActive);
+  let leftOnce = !autoActivated;
   let userTouched = false;
   /** @type {{dispose: () => void}[]} */
   const subs = [];
+  const onActive = vscode.window.onDidChangeActiveTextEditor?.((ed) => {
+    const activeKey = ed?.document?.uri?.fsPath?.toLowerCase();
+    if (activeKey === key) {
+      if (leftOnce) userTouched = true;
+    } else if (ed || !openedTab.isActive) {
+      leftOnce = true;
+    }
+  });
   const onSel = vscode.window.onDidChangeTextEditorSelection?.((ev) => {
     if (ev.kind && ev.textEditor?.document?.uri?.fsPath?.toLowerCase() === key) userTouched = true;
   });
@@ -5936,8 +5945,12 @@ async function openInBackground(file) {
   const onTabs = vscode.window.tabGroups?.onDidChangeTabs?.((ev) => {
     if (ev.closed?.includes(openedTab) || ev.opened?.some((tab) => tab !== openedTab && tabMatchesPath(tab))) {
       userTouched = true;
+    } else if (ev.changed?.includes(openedTab)) {
+      if (!openedTab.isActive) leftOnce = true;
+      else if (leftOnce) userTouched = true;
     }
   });
+  if (onActive) subs.push(onActive);
   if (onSel) subs.push(onSel);
   if (onDoc) subs.push(onDoc);
   if (onTabs) subs.push(onTabs);

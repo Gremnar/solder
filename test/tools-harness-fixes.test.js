@@ -553,14 +553,16 @@ test("P1-1, P1-2, P2-3 & P3-11: Review->Undo mixed-EOL fidelity, EOL-only undoSt
       await tools.undo(e1.change);
       assert.equal(fs.readFileSync(emptyPath, "utf8"), emptyOrig, "two successive Undos restore exact bytes");
 
-      // Exact Tab-instance & user-interaction protection: reopen-closed, split-right, and cursor-move-then-switch-away
-      // must NEVER close user-reopened, split, or interacted-with tabs.
+      // Exact Tab-instance & user-interaction protection: reopen-closed, split-right, cursor-move-then-switch-away,
+      // and switch-away-and-back (without cursor move) must NEVER close user tabs.
+      const activeListeners = new Set();
       const selListeners = new Set();
       const tabListeners = new Set();
+      vscodeStub.window.onDidChangeActiveTextEditor = (/** @type {any} */ fn) => { activeListeners.add(fn); return { dispose() { activeListeners.delete(fn); } }; };
       vscodeStub.window.onDidChangeTextEditorSelection = (/** @type {any} */ fn) => { selListeners.add(fn); return { dispose() { selListeners.delete(fn); } }; };
       vscodeStub.window.tabGroups.onDidChangeTabs = (/** @type {any} */ fn) => { tabListeners.add(fn); return { dispose() { tabListeners.delete(fn); } }; };
       try {
-        for (const mode of ["reopen", "split", "move-switch"]) {
+        for (const mode of ["reopen", "split", "move-switch", "switch-back"]) {
           tabs.length = 0;
           vscodeStub.window.activeTextEditor = undefined;
           const p = path.join(ws, `tab-${mode}.ts`);
@@ -584,6 +586,15 @@ test("P1-1, P1-2, P2-3 & P3-11: Review->Undo mixed-EOL fidelity, EOL-only undoSt
                   for (const fn of selListeners) fn({ textEditor: { document: { uri: uriOf(p) } }, kind: 1, selections: [] });
                   created.isActive = false;
                   vscodeStub.window.activeTextEditor = { document: { uri: uriOf(path.join(ws, "other.md")) } };
+                } else if (mode === "switch-back") {
+                  const otherEd = { document: { uri: uriOf(path.join(ws, "notes.md")) } };
+                  created.isActive = false;
+                  vscodeStub.window.activeTextEditor = otherEd;
+                  for (const fn of activeListeners) fn(otherEd);
+                  const backEd = { document: { uri: uriOf(p) } };
+                  created.isActive = true;
+                  vscodeStub.window.activeTextEditor = backEd;
+                  for (const fn of activeListeners) fn(backEd);
                 }
                 report(p, []);
               }, 5);
@@ -596,6 +607,7 @@ test("P1-1, P1-2, P2-3 & P3-11: Review->Undo mixed-EOL fidelity, EOL-only undoSt
         }
       } finally {
         tabs.length = 0;
+        delete vscodeStub.window.onDidChangeActiveTextEditor;
         delete vscodeStub.window.onDidChangeTextEditorSelection;
         delete vscodeStub.window.tabGroups.onDidChangeTabs;
       }
