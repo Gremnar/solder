@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.13.6] - 2027-01-01
+
+- **Clickable file links in chat.** Open local, scratch and workspace files from `file://` links. Solder decodes URL escapes and jumps to the specified line, column or range. It recognizes the UNC path of a mapped workspace drive and blocks unsafe schemes and untrusted shares.
+- **More accurate symbol references.** Solder counts each use even when several share a line with the declaration. If you omit the line number, it lists other lines where the name appears. Successful language service lookups for references no longer append a workspace text search. For external and scratch files, the fallback text search checks the file or scratch folder and uses unsaved lines from the target editor.
+- **Clearer edit results and unsaved changes.** Tool guidance and messages such as `No new problems in app.ts.` make clear which file was checked. `read_file` flags unsaved editor text. After approval, `edit_file` reports when it saved existing unsaved changes along with the edit. A whole-file `write_file` reports when it replaced an unsaved buffer and backed it up for Undo.
+- **Mixed line endings.** When using `edit_file` on a closed file with both LF and CRLF, Solder preserves untouched bytes in UTF-8 and BOM-marked UTF-16 files and backs up the original bytes for Review and Undo. TypeScript diagnostics wait for the updated file to load. Solder leaves diagnostic tabs open if you interact with them or select them again. Closed PowerShell scripts stay closed during these checks.
+- **More precise rename hints.** `move_item` looks for complete filenames and path-qualified names, avoiding unrelated matches on a bare filename stem. For external and scratch files, it checks only the parent folder.
+- **Multiline searches and exact locations.** Both ripgrep and the built-in search handle multiline literals and regular expressions, including line anchors in CRLF files. `edit_file` lists distinct columns for overlapping matches on one line. `read_file` rejects ranges where `end_line` is less than `start_line`.
+
 ## 0.13.5 (2027-01-01)
 
 - **Approval notes preserved when approving.** Notes on `run`, `run_tests` and file approval cards now reach the model when you choose **Allow** or **Remember** where available, as well as **Decline**. Solder keeps the note whether the action succeeds or fails. It survives output trimming, compaction and Assist carry-over without duplication.
